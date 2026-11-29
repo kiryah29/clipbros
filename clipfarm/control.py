@@ -480,7 +480,13 @@ class ControlPages:
                        and "instagram" not in (rc.get("posted_to") or {}) else "")
                     + (f"<a class='btn ghost' href='{e(rc['posted_to']['instagram'])}' target='_blank' "
                        f"rel='noopener'>On Instagram</a>"
-                       if (rc.get("posted_to") or {}).get("instagram", "").startswith("https://") else "") +
+                       if (rc.get("posted_to") or {}).get("instagram", "").startswith("https://") else "")
+                    + (f"<a class='btn' href='{url}/youtube'>Post to YouTube</a>"
+                       if self.posting and c.status != "rejected"
+                       and "youtube" not in (rc.get("posted_to") or {}) else "")
+                    + (f"<a class='btn ghost' href='{e(rc['posted_to']['youtube'])}' target='_blank' "
+                       f"rel='noopener'>On YouTube</a>"
+                       if (rc.get("posted_to") or {}).get("youtube", "").startswith("https://") else "") +
                     f"<form method='post' action='{url}/approve'><button>Approve</button></form>"
                     f"<form method='post' action='{url}/reject'><button class='ghost'>Reject</button></form></div></div>")
         body = "".join(out) or "<p class='mut'>No finished clips yet.</p>"

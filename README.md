@@ -382,6 +382,50 @@ published. The status page publishes the reel once Instagram has processed it an
 link in the clip's receipt (`posted_to.instagram`). The Page token and Instagram account id
 are in `data/instagram_token.json` (gitignored).
 
+## Post to YouTube Shorts (YouTube Data API v3)
+
+Same app, same review flow: `/clips` shows **Post to YouTube** next to the TikTok and
+Instagram buttons (when `CONTROL_ALLOW_POSTING=1`). Connect the channel once at `/youtube`;
+the app keeps a refresh token in `data/youtube_token.json` (gitignored) and renews the access
+token by itself, so you stay linked until you disconnect or revoke it in your Google account.
+
+One-time setup in Google Cloud (about 10 minutes):
+
+1. Go to console.cloud.google.com, create a project (e.g. "ClipBros").
+2. APIs & Services, Library: enable **YouTube Data API v3**.
+3. APIs & Services, **OAuth consent screen** (Google Auth Platform): user type **External**,
+   app name ClipBros, your email as support and developer contact. Under Data access add the
+   scopes `youtube.upload` and `youtube.readonly`. Under Audience leave it in **Testing** and
+   add the Google account that owns the YouTube channel as a **test user**.
+4. APIs & Services, Credentials, **Create credentials, OAuth client ID**, type **Web
+   application**. Under Authorized redirect URIs add exactly
+   `https://laptop.clipbros.app/callback/youtube` and `https://clipbros.app/callback/youtube`.
+5. Put the client ID and secret in `.env` as `YOUTUBE_CLIENT_ID` and `YOUTUBE_CLIENT_SECRET`,
+   plus `YOUTUBE_REDIRECT_URIS` (the same URIs, comma-separated, the first is the default).
+   Restart the app, open `/youtube`, click Connect and pick the channel (choose the brand
+   account if the channel is one).
+
+The review screen shows the channel, the reel, a title (the clip's hook plus `#Shorts`, at
+most 100 characters), a description (`YOUTUBE_DEFAULT_DESCRIPTION`, `{channel}` replaced),
+visibility and a consent box. Post uploads the file with a resumable upload (category Gaming,
+not made for kids) and saves `https://youtube.com/shorts/<id>` in the clip's receipt
+(`posted_to.youtube`). A vertical reel under 3 minutes is filed as a Short automatically.
+
+Limits to know:
+
+- **Private until audited.** Google locks every video uploaded through an unaudited API
+  project to private. Change visibility by hand in YouTube Studio, or apply for the
+  [YouTube API audit](https://support.google.com/youtube/contact/yt_api_form) to post public
+  Shorts straight from the app.
+- **Quota.** A project gets 10,000 units a day by default and an upload is one of the most
+  expensive calls (1,600 units in Google's quota table), so plan on about 6 uploads a day
+  until you request more quota (the same audit form).
+- **Testing mode logins expire after 7 days.** While the consent screen is in Testing, Google
+  drops the refresh token after a week and `/youtube` asks you to connect again. Publishing
+  the consent screen (no verification needed for your own use) removes that.
+
+`YOUTUBE_API_KEY` stays separate: it only reads live chat.
+
 ## Control page (test runs from another computer)
 
 The `tiktok-app` web app also has a password-protected control page at `/control`.
