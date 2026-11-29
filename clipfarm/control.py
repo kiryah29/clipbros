@@ -140,12 +140,13 @@ def stream_state(log: str) -> str:
 
 class RunManager:
     def __init__(self, root: Path, keep_days: float = 3, cmd=default_cmd, max_running: int = MAX_RUNNING,
-                 streamers: StreamerRegistry | None = None):
+                 streamers: StreamerRegistry | None = None, keep: Callable[[str], bool] | None = None):
         self.root, self.keep_s, self.cmd, self.max_running = root, keep_days * 86400, cmd, max_running
         # kept next to the run folders' parent (data/streamers.json), so it outlives cleanup
         self.streamers = streamers or StreamerRegistry(root.parent / STREAMERS_FILE)
         root.mkdir(parents=True, exist_ok=True)
         self.runs: dict[str, dict] = {}
+        self.keep: Callable[[str], bool] = keep or (lambda rid: False)   # e.g. clips still waiting to be posted
         self.procs: dict[str, asyncio.subprocess.Process] = {}
         self.tasks: set[asyncio.Task] = set()
         for f in root.glob("*/run.json"):
@@ -257,7 +258,8 @@ class RunManager:
     def cleanup(self, now: float | None = None) -> None:
         now = now or time.time()
         for rid, r in list(self.runs.items()):
-            if r["status"] not in ACTIVE and now - (r.get("ended") or r["created"]) > self.keep_s:
+            if (r["status"] not in ACTIVE and now - (r.get("ended") or r["created"]) > self.keep_s
+                    and not self.keep(rid)):
                 shutil.rmtree(self.dir(rid), ignore_errors=True)
                 del self.runs[rid]
 
@@ -330,6 +332,7 @@ class ControlPages:
         self.runs, self.sessions, self.hash, self.page = runs, sessions, password_hash, page
         self.limiter = LoginLimiter()
         self.posting = posting   # the owner turned TikTok posting on (CONTROL_ALLOW_POSTING=1)
+        self.on_mark: Callable[[str, int, str], None] = lambda rid, cid, status: None   # post queue
 
     def _signin_form(self, msg: str = "") -> str:
         return (f"{msg}<form class='card' method='post' action='/signin'>"
@@ -413,6 +416,7 @@ class ControlPages:
  <label>Minutes (1-{MAX_MINUTES})<input type='number' name='minutes' min='1' max='{MAX_MINUTES}' value='30' required></label>
  <p><button>Start run</button></p>
  <p class='mut'>Up to {MAX_RUNNING} runs at once; extra runs wait in line. Nothing is posted anywhere.</p></form>
+<p><a class='btn ghost' href='/control/posts'>Posts: queue and where each clip went &rarr;</a></p>
 <h2>Runs</h2><div id='runs'>{self.runs_html()}</div>
 <h2>Saved streamers</h2>{self.streamers_html()}
 <script>setInterval(async()=>{{const r=await fetch('/control/runs');
@@ -504,9 +508,11 @@ class ControlPages:
 
     async def mark(self, request: web.Request) -> web.Response:
         rid = self._rid(request)
-        action = request.match_info["action"]
-        self.runs.set_status(rid, int(request.match_info["cid"]), action + "d")
-        raise web.HTTPFound(f"/clips?run={rid}")
+        action, cid = request.match_info["action"], int(request.match_info["cid"])
+        self.runs.set_status(rid, cid, action + "d")
+        self.on_mark(rid, cid, action + "d")
+        nxt = str((await request.post()).get("next", ""))
+        raise web.HTTPFound(nxt if re.fullmatch(r"/control/posts(\?status=[a-z]+)?", nxt) else f"/clips?run={rid}")
 
     def routes(self) -> list:
         clip = "/runs/{rid}/clip/{cid:\\d+}"

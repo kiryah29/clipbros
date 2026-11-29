@@ -194,6 +194,29 @@ document.getElementById('f').addEventListener('submit',()=>{{g.disabled=true;g.t
             "<p class='mut'>YouTube needs a few minutes to process it. Check its visibility in YouTube "
             "Studio.</p></div><p><a href='/clips'>&larr; Clips</a></p>"))
 
+    async def auto_post(self, rid: str, cid: int, settings: dict | None = None) -> str:
+        """Upload a queued clip as a Short without a page (the post queue). Returns its link."""
+        if not self.cfg:
+            raise YouTubeError("YouTube is not set up in .env.")
+        tok = await self.token()
+        if not tok:
+            raise YouTubeError("YouTube is not connected. Connect it at /youtube.")
+        c, path = self.runs.clip(rid, cid), self.runs.clip_file(rid, cid)
+        if not c or not path:
+            raise YouTubeError("The clip file is gone.")
+        privacy = (settings or {}).get("youtube_privacy") or "public"
+        async with self.locks.setdefault((rid, cid), asyncio.Lock()):
+            done = (self.runs.clip(rid, cid).receipt.get("posted_to") or {}).get("youtube")
+            if done:
+                return done
+            vid = await self.client().upload(tok, path, default_title(c), default_description(c),
+                                             privacy if privacy in PRIVACY else "public",
+                                             tags=[c.channel, "shorts", "gaming", "clips"])
+            url = short_url(vid)
+            self.runs.update_receipt(rid, cid, {"posted_to": {
+                **(self.runs.clip(rid, cid).receipt.get("posted_to") or {}), "youtube": url}})
+        return url
+
     def routes(self) -> list:
         clip = "/runs/{rid}/clip/{cid:\\d+}/youtube"
         return [

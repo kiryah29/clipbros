@@ -426,6 +426,26 @@ Limits to know:
 
 `YOUTUBE_API_KEY` stays separate: it only reads live chat.
 
+## Posts page and post queue (`clipfarm/posting.py`)
+
+`/control/posts` shows every clip by status (To review, Held, Approved, Posted, Rejected,
+Failed) and, per clip, where it is posted: Instagram, TikTok and YouTube each get a chip
+(posted with a link, in queue, failed with the reason and a Retry button, or "post by hand").
+
+With `CONTROL_ALLOW_POSTING=1`, approving a clip (here or on `/clips`) puts it in the post
+queue. The first one goes out at the next check (every 30 s); each next one waits until
+`gap_hours` (default 4) after the last post. "Post now" skips the wait for one clip, "Take
+out of queue" puts it back to To review, rejecting removes it. The queue and its settings
+live in `data/post_queue.json` and survive a restart; run folders with clips still waiting
+are not cleaned up.
+
+Settings on the page: hours between posts, auto on/off per platform, TikTok privacy and
+comment/duet/stitch switches, YouTube visibility, and a pause switch. TikTok auto posting
+stays off until a privacy option is picked (TikTok's rules: no default). A platform with
+auto off keeps its review page ("post by hand"). A failed post is retried up to 3 times,
+20 minutes apart; an upload cut off by an app restart is never retried on its own, since it
+may have gone out. A clip already posted by hand is never posted again.
+
 ## Control page (test runs from another computer)
 
 The `tiktok-app` web app also has a password-protected control page at `/control`.

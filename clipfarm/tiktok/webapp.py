@@ -6,11 +6,13 @@ consent declaration, and an explicit Post click for every video.
 """
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import re
 import os
 import secrets
+import time
 from urllib.parse import urlparse
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from ..control import COOKIE, ControlPages, RunManager, Sessions, auth_middlewar
 from ..hooklab import HookLabPages
 from ..instagram import api as ig_api
 from ..instagram.webapp import MEDIA_RE, InstagramPages
+from ..posting import Poster, PostQueue, PostsPages
 from ..queue import ClipQueue
 from ..youtube import api as yt_api
 from ..youtube.webapp import YouTubePages
@@ -43,7 +46,8 @@ def page(title: str, body: str, status: int = 200) -> web.Response:
            f"<meta name='viewport' content='width=device-width,initial-scale=1'><title>{html.escape(title)}</title>"
            f"{brand.FONTS_LINK}<style>{CSS}</style></head><body>"
            f"<header>{brand.logo_html().replace('{home}', '/')}<span class='label'>Clip bros app</span></header>{body}"
-           f"<p class='mut'><a href='/control'>Control</a> &middot; <a href='/clips'>Clips</a> &middot; "
+           f"<p class='mut'><a href='/control'>Control</a> &middot; <a href='/control/posts'>Posts</a> &middot; "
+           f"<a href='/clips'>Clips</a> &middot; "
            f"<a href='/hooklab'>Hook lab</a> &middot; "
            f"<a href='{LEGAL}terms.html'>Terms</a> &middot; "
            f"<a href='{LEGAL}privacy.html'>Privacy</a></p></body></html>")
@@ -100,6 +104,7 @@ class App:
         self.runs: RunManager | None = None    # control runs, where the live clips are
         self.states: set[str] = set()
         self.http: aiohttp.ClientSession | None = None
+        self.poll_s = 5.0                      # auto_post: seconds between status checks
 
     # -- helpers --------------------------------------------------------------------
     def client(self) -> TikTokClient:
@@ -136,7 +141,7 @@ class App:
         base = f"/runs/{rid}/clip/{cid}"
         return {"clip": self.runs.clip(rid, cid), "path": self.runs.clip_file(rid, cid),
                 "video": f"{base}.mp4", "post": f"{base}/tiktok/post", "back": f"{base}/tiktok",
-                "mark": lambda st: self.runs.set_status(rid, cid, st), "posted_status": "posted"}
+                "mark": lambda st: self.runs.set_status(rid, cid, st), "posted_status": "posted", "rid": rid}
 
     def run_clips(self) -> list[tuple[dict, object]]:
         """Rendered clips from the control runs, newest run first, rejected and posted ones left out."""
@@ -311,13 +316,53 @@ f.addEventListener('input',sync);f.addEventListener('change',sync);sync();
         except TikTokError as ex:
             return page("Not posted", f"<p class='err'>{friendly(ex)}</p><a href='{t['back']}'>Back</a>")
         t["mark"](t["posted_status"])
-        body = f"""<div class='card'><p>Upload sent to TikTok. Checking status&hellip;</p><p id='s' class='mut'>PROCESSING</p></div>
+        if t.get("rid"):   # remember where it went, so the post queue never posts it again
+            self.runs.update_receipt(t["rid"], t["clip"].id, {"posted_to": {
+                **(t["clip"].receipt.get("posted_to") or {}), "tiktok": f"publish:{pid}"}})
+        body =f"""<div class='card'><p>Upload sent to TikTok. Checking status&hellip;</p><p id='s' class='mut'>PROCESSING</p></div>
 <script>
 async function poll(){{const r=await fetch('/status/{e(pid)}');const j=await r.json();
  document.getElementById('s').textContent=j.status||j.error||'unknown';
  if(!['PUBLISH_COMPLETE','FAILED'].includes(j.status)&&!j.error)setTimeout(poll,3000);}}poll();
 </script>"""
         return page("Posting", body)
+
+    async def auto_post(self, rid: str, cid: int, settings: dict) -> str:
+        """Post a queued run clip without a page (the post queue), with the privacy and interaction
+        choices the owner saved on /control/posts. Returns the video's link (or the profile's)."""
+        tok = await self.token()
+        if not tok:
+            raise TikTokError("TikTok is not connected. Connect it at /tiktok.")
+        if not self.runs or rid not in self.runs.runs:
+            raise TikTokError("The clip's run is gone.")
+        c, path = self.runs.clip(rid, cid), self.runs.clip_file(rid, cid)
+        if not c or not path:
+            raise TikTokError("The clip file is gone.")
+        info = await self.client().creator_info(tok)
+        privacy = settings.get("tiktok_privacy", "")
+        if privacy not in info.get("privacy_level_options", []):
+            raise TikTokError(f"privacy_level_option_mismatch: '{PRIVACY_LABELS.get(privacy, privacy or 'none')}'"
+                              " is not allowed for this account. Pick another on the Posts page.")
+        post_info = {"title": caption(c), "privacy_level": privacy, "video_cover_timestamp_ms": 1000}
+        for k, key in (("comment", "tiktok_comments"), ("duet", "tiktok_duet"), ("stitch", "tiktok_stitch")):
+            post_info[f"disable_{k}"] = bool(info.get(f"{k}_disabled")) or not settings.get(key)
+        pid = await self.client().publish_video(tok, path, post_info)
+        user = info.get("creator_username", "")
+        url = f"https://www.tiktok.com/@{user}" if user else f"publish:{pid}"
+        deadline = time.time() + 10 * 60
+        while time.time() < deadline:
+            data = await self.client().publish_status(tok, pid)
+            st = data.get("status")
+            if st == "FAILED":
+                raise TikTokError(f"TikTok could not publish it: {data.get('fail_reason') or 'unknown reason'}")
+            if st == "PUBLISH_COMPLETE":
+                ids = data.get("publicaly_available_post_id") or []   # TikTok's spelling
+                if ids and user:
+                    url = f"https://www.tiktok.com/@{user}/video/{ids[0]}"
+                break
+            await asyncio.sleep(self.poll_s)
+        self.runs.update_receipt(rid, cid, {"posted_to": {**(c.receipt.get("posted_to") or {}), "tiktok": url}})
+        return url
 
     async def status(self, request: web.Request) -> web.Response:
         tok = await self.token()
@@ -333,12 +378,16 @@ async function poll(){{const r=await fetch('/status/{e(pid)}');const j=await r.j
 def build_app(cfg: Config, db_path: Path, token_path: Path, password_hash: str | None = None,
               allow_posting: bool = False, control_dir: Path | None = None, keep_days: float = 3,
               ig_cfg: "ig_api.Config | None" = None,
-              yt_cfg: "yt_api.Config | None" = None) -> web.Application:
+              yt_cfg: "yt_api.Config | None" = None, post_loop: bool = True) -> web.Application:
     """Public: home, terms, privacy, TikTok files, the OAuth callback, sign-in. Everything else needs
-    the shared password. The TikTok posting pages exist only when the owner sets allow_posting."""
+    the shared password. The TikTok posting pages exist only when the owner sets allow_posting.
+    With posting on, approved clips go into the post queue and post_loop posts them on their own."""
     app_state = App(cfg, ClipQueue(db_path), TokenStore(token_path))
     sessions = Sessions()
-    runs = RunManager(control_dir or db_path.parent / "control", keep_days)
+    control_root = control_dir or db_path.parent / "control"
+    # approved clips wait here to be posted (data/post_queue.json); only when posting is on
+    queue = PostQueue(control_root.parent / "post_queue.json") if allow_posting else None
+    runs = RunManager(control_root, keep_days, keep=queue.keeps_run if queue else None)
     app_state.runs = runs
     pages = ControlPages(runs, sessions, password_hash, page, posting=allow_posting)
     redirect_path = urlparse(cfg.redirect_uri).path or "/callback"
@@ -346,6 +395,20 @@ def build_app(cfg: Config, db_path: Path, token_path: Path, password_hash: str |
                            runs, page, lambda: app_state.http) if allow_posting else None
     tube = YouTubePages(yt_cfg, yt_api.TokenStore(token_path.with_name("youtube_token.json")),
                         runs, page, lambda: app_state.http) if allow_posting else None
+    poster = Poster(queue, runs, {"instagram": insta.auto_post, "tiktok": app_state.auto_post,
+                                  "youtube": tube.auto_post}) if queue else None
+    posts = PostsPages(runs, page, queue, poster, connected={
+        "instagram": lambda: bool(insta and insta.cfg and insta.store.load()),
+        "tiktok": lambda: bool(app_state.store.load()),
+        "youtube": lambda: bool(tube and tube.cfg and tube.store.load())})
+
+    def on_mark(rid: str, cid: int, status: str) -> None:
+        if status == "approved":
+            posts.approved(rid, cid)
+        elif status == "rejected":
+            posts.rejected(rid, cid)
+    pages.on_mark = on_mark
+    bg: dict[str, asyncio.Task] = {}
     public = re.compile(r"^/(|index\.html|terms\.html|privacy\.html|tiktok[A-Za-z0-9]+\.txt|signin)$")
     media = re.compile(MEDIA_RE)
 
@@ -357,6 +420,7 @@ def build_app(cfg: Config, db_path: Path, token_path: Path, password_hash: str |
         return bool(insta and (path in insta.redirect_paths or media.match(path)))
 
     app = web.Application(middlewares=[auth_middleware(sessions, is_public)])
+    app["poster"] = poster
 
     async def home(request: web.Request) -> web.StreamResponse:
         if sessions.valid(request.cookies.get(COOKIE)):
@@ -365,8 +429,12 @@ def build_app(cfg: Config, db_path: Path, token_path: Path, password_hash: str |
 
     async def on_start(_: web.Application) -> None:
         app_state.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600))
+        if poster and post_loop:
+            bg["post_loop"] = asyncio.get_running_loop().create_task(poster.loop())
 
     async def on_stop(_: web.Application) -> None:
+        if "post_loop" in bg:
+            bg["post_loop"].cancel()
         await app_state.http.close()
         for rid in list(runs.procs):   # don't leave test runs behind when the app stops
             await runs.stop(rid)
@@ -377,7 +445,7 @@ def build_app(cfg: Config, db_path: Path, token_path: Path, password_hash: str |
         web.get("/", home), web.get(redirect_path, app_state.callback),
         web.get(r"/{name:(?:index|terms|privacy)\.html}", app_state.static_doc),
         web.get(r"/{name:tiktok[A-Za-z0-9]+\.txt}", app_state.static_doc),
-        *pages.routes(), *HookLabPages(runs, page).routes(),
+        *pages.routes(), *HookLabPages(runs, page).routes(), *posts.routes(),
     ])
     if allow_posting:   # owner-only switch (CONTROL_ALLOW_POSTING=1 in .env)
         app.add_routes([
