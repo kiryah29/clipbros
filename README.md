@@ -372,13 +372,13 @@ Instagram account and posts with that Page token.
 The redirect URI is picked from `INSTAGRAM_REDIRECT_URIS` by the host the page was opened on
 (`X-Forwarded-Host`, else `Host`), falling back to the first entry; a value from the request is
 never used. The chosen URI is stored with the login `state` on the server and reused for the
-code exchange, because Meta rejects a code swapped with a different redirect URI. The public
-reel link uses the same host. Reconnect when the page says the login
-has expired (about 60 days).
+code exchange, because Meta rejects a code swapped with a different redirect URI. Reconnect
+when the page says the login has expired (about 60 days).
 
-Meta downloads the video itself, so while a reel is posted the app serves it at a random,
-public link (`/ig/media/<token>.mp4`) that expires after 2 hours or as soon as the reel is
-published. The status page publishes the reel once Instagram has processed it and saves the
+The app sends the video file straight to Meta with a resumable upload
+(`rupload.facebook.com/ig-api-upload/...`), so Meta never downloads it from this app and no
+video is served publicly. (Before, Meta had to download the reel through the Cloudflare tunnel,
+and posts failed with "Media upload has failed with error code 2207076/2207077".) The status page publishes the reel once Instagram has processed it and saves the
 link in the clip's receipt (`posted_to.instagram`). The Page token and Instagram account id
 are in `data/instagram_token.json` (gitignored).
 

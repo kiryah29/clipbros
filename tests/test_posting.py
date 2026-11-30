@@ -107,7 +107,9 @@ def test_approve_on_posts_page_queues_and_posts_to_instagram(tmp_path, monkeypat
         await g.setup()
         gs = web.TCPSite(g, "127.0.0.1", 0)
         await gs.start()
-        monkeypatch.setattr(ig, "GRAPH", f"http://127.0.0.1:{gs._server.sockets[0].getsockname()[1]}")
+        gbase = f"http://127.0.0.1:{gs._server.sockets[0].getsockname()[1]}"
+        monkeypatch.setattr(ig, "GRAPH", gbase)
+        monkeypatch.setattr(ig, "RUPLOAD", gbase)
         ig.TokenStore(tmp_path / "instagram_token.json").save(
             ig.Token({"access_token": "page-token", "user_id": "1784", "expires_in": 9999}))
         app = build_app(TT, tmp_path / "q.db", tmp_path / "tiktok_token.json",
@@ -201,7 +203,9 @@ def test_connections_page_shows_accounts_and_disconnects(tmp_path, monkeypatch):
         await g.setup()
         gs = web.TCPSite(g, "127.0.0.1", 0)
         await gs.start()
-        monkeypatch.setattr(ig, "GRAPH", f"http://127.0.0.1:{gs._server.sockets[0].getsockname()[1]}")
+        gbase = f"http://127.0.0.1:{gs._server.sockets[0].getsockname()[1]}"
+        monkeypatch.setattr(ig, "GRAPH", gbase)
+        monkeypatch.setattr(ig, "RUPLOAD", gbase)
         store = ig.TokenStore(tmp_path / "instagram_token.json")
         store.save(ig.Token({"access_token": "page-token", "user_id": "1784", "expires_in": 9999}))
         app = build_app(TT, tmp_path / "q.db", tmp_path / "tiktok_token.json",

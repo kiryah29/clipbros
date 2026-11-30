@@ -1,8 +1,8 @@
 """Instagram pages of the web app: connect the account, review a clip, post it as a reel.
 
 Same flow as TikTok: every reel is checked on a review screen and posted with an explicit
-click. Meta fetches the video itself, so for the upload the reel is served from a public,
-random, short-lived URL on this app (/ig/media/<token>.mp4) and the link is dropped after.
+click. The app sends the video file straight to Meta (resumable upload), so Meta never has to
+download it from this app and nothing is served publicly.
 """
 from __future__ import annotations
 
@@ -11,19 +11,16 @@ import html
 import os
 import secrets
 import time
-from pathlib import Path
 from urllib.parse import urlparse
 
 from aiohttp import web
 
 from ..posting import back_to
 
-from .api import Config, InstagramClient, InstagramError, Token, TokenStore, authorize_url, public_base
+from .api import Config, InstagramClient, InstagramError, Token, TokenStore, authorize_url
 
 e = html.escape
 DEFAULT_CAPTION = "Clip from {channel} #gaming #streamer #clips #reels"
-MEDIA_TTL_S = 2 * 3600
-MEDIA_RE = r"^/ig/media/[A-Za-z0-9_-]{24,}\.mp4$"
 
 
 def default_caption(clip) -> str:
@@ -38,7 +35,6 @@ class InstagramPages:
         self.cfg, self.store, self.runs, self.page = cfg, store, runs, page
         self.http = http_getter                 # the app's aiohttp session (made at startup)
         self.states: dict[str, str] = {}       # OAuth state -> the redirect_uri the login used
-        self.media: dict[str, tuple[Path, float]] = {}
         self.pending: dict[str, dict] = {}      # container id -> what to publish and mark
         self.locks: dict[str, asyncio.Lock] = {}
         self.poll_s = 5.0                       # auto_post: seconds between processing checks
@@ -184,17 +180,14 @@ c.addEventListener('change',()=>{{g.disabled=!c.checked;}});</script>"""
         if "consent" not in form:
             return self.page("Not posted", "<p class='err'>Tick the box to confirm you reviewed the clip.</p>")
         ig_id = tok.user_id
-        link = secrets.token_urlsafe(24)
-        self.media[link] = (path, time.time() + MEDIA_TTL_S)
-        url = f"{public_base(self.redirect_for(request))}/ig/media/{link}.mp4"
         try:
             container = await self.client().create_reel(
-                tok, ig_id, url, str(form.get("caption", "")), "share_to_feed" in form)
+                tok, ig_id, str(form.get("caption", "")), "share_to_feed" in form)
+            await self.client().upload_video(tok, container, path)
         except InstagramError as ex:
-            self.media.pop(link, None)
             return self.page("Not posted", f"<p class='err'>{e(str(ex))}</p>"
                              f"<a href='/runs/{rid}/clip/{c.id}/instagram'>Back</a>")
-        self.pending[container] = {"rid": rid, "cid": c.id, "link": link, "media": None, "ig_id": ig_id}
+        self.pending[container] = {"rid": rid, "cid": c.id, "media": None, "ig_id": ig_id}
         body = f"""<div class='card'><p>Instagram is processing the reel. This takes up to a few minutes;
 keep this page open.</p><p id='s' class='mut'>IN_PROGRESS</p></div>
 <script>
@@ -225,10 +218,7 @@ async function poll(){{const r=await fetch('/instagram/status/{e(container)}');c
                     self.runs.update_receipt(job["rid"], job["cid"], {"posted_to": {
                         **(self.runs.clip(job["rid"], job["cid"]).receipt.get("posted_to") or {}),
                         "instagram": job["permalink"] or job["media"]}})
-                    self.media.pop(job["link"], None)
                     return web.json_response({"status": "PUBLISHED", "permalink": job["permalink"]})
-                if code in ("ERROR", "EXPIRED"):
-                    self.media.pop(job["link"], None)
                 return web.json_response({"status": code, "detail": st.get("status", "")})
             except InstagramError as ex:
                 return web.json_response({"error": str(ex)})
@@ -243,39 +233,24 @@ async function poll(){{const r=await fetch('/instagram/status/{e(container)}');c
         c, path = self.runs.clip(rid, cid), self.runs.clip_file(rid, cid)
         if not c or not path:
             raise InstagramError("The clip file is gone.")
-        link = secrets.token_urlsafe(24)
-        self.media[link] = (path, time.time() + MEDIA_TTL_S)
-        url = f"{public_base(self.cfg.redirect_uris[0])}/ig/media/{link}.mp4"
-        try:
-            container = await self.client().create_reel(tok, tok.user_id, url, default_caption(c), True)
-            deadline = time.time() + 15 * 60
-            while True:
-                st = await self.client().container_status(tok, container)
-                code = st.get("status_code", "")
-                if code == "FINISHED":
-                    break
-                if code in ("ERROR", "EXPIRED"):
-                    raise InstagramError(f"Instagram could not process the reel: {st.get('status') or code}")
-                if time.time() > deadline:
-                    raise InstagramError("Instagram took longer than 15 minutes to process the reel.")
-                await asyncio.sleep(self.poll_s)
-            media = await self.client().publish(tok, tok.user_id, container)
-            permalink = await self.client().permalink(tok, media) or media
-        finally:
-            self.media.pop(link, None)
+        container = await self.client().create_reel(tok, tok.user_id, default_caption(c), True)
+        await self.client().upload_video(tok, container, path)
+        deadline = time.time() + 15 * 60
+        while True:
+            st = await self.client().container_status(tok, container)
+            code = st.get("status_code", "")
+            if code == "FINISHED":
+                break
+            if code in ("ERROR", "EXPIRED"):
+                raise InstagramError(f"Instagram could not process the reel: {st.get('status') or code}")
+            if time.time() > deadline:
+                raise InstagramError("Instagram took longer than 15 minutes to process the reel.")
+            await asyncio.sleep(self.poll_s)
+        media = await self.client().publish(tok, tok.user_id, container)
+        permalink = await self.client().permalink(tok, media) or media
         self.runs.update_receipt(rid, cid, {"posted_to": {
             **(self.runs.clip(rid, cid).receipt.get("posted_to") or {}), "instagram": permalink}})
         return permalink
-
-    async def media_file(self, request: web.Request) -> web.StreamResponse:
-        """Public on purpose: Meta downloads the reel from here. Random, short-lived links only."""
-        now = time.time()
-        for k in [k for k, (_, exp) in self.media.items() if exp < now]:
-            del self.media[k]
-        hit = self.media.get(request.match_info["link"])
-        if not hit:
-            raise web.HTTPNotFound()
-        return web.FileResponse(hit[0], headers={"Cache-Control": "no-store"})
 
     def routes(self) -> list:
         clip = "/runs/{rid}/clip/{cid:\\d+}/instagram"
@@ -285,5 +260,4 @@ async function poll(){{const r=await fetch('/instagram/status/{e(container)}');c
             *(web.get(p, self.callback) for p in self.redirect_paths),
             web.get(clip, self.review), web.post(clip + "/post", self.post),
             web.get("/instagram/status/{container}", self.status),
-            web.get("/ig/media/{link:[A-Za-z0-9_-]{24,}}.mp4", self.media_file),
         ]

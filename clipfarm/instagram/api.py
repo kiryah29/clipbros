@@ -8,7 +8,8 @@ Facebook Page the logged-in user manages. Your own accounts (app roles) need no 
      GET /<v>/oauth/access_token  grant_type=fb_exchange_token       -> long-lived token (~60 days)
   3. GET /<v>/me/accounts, then /<page>?fields=instagram_business_account,access_token
                                                                     -> IG user id + Page token
-  4. POST /<IG_ID>/media  media_type=REELS, video_url=...           -> container (Meta fetches the video)
+  4. POST /<IG_ID>/media  media_type=REELS, upload_type=resumable   -> container
+     POST rupload.facebook.com/ig-api-upload/<v>/<container>        <- the video bytes, sent by this app
      GET  /<container>?fields=status_code                           -> IN_PROGRESS, FINISHED, ERROR, EXPIRED
      POST /<IG_ID>/media_publish creation_id=<container>            -> media id
 """
@@ -26,6 +27,8 @@ import aiohttp
 VERSION = "v25.0"
 AUTH_URL = "https://www.facebook.com/dialog/oauth"
 GRAPH = "https://graph.facebook.com"
+RUPLOAD = "https://rupload.facebook.com"      # where the video bytes go (resumable upload)
+UPLOAD_TIMEOUT_S = 15 * 60
 # business_management: without it /me/accounts misses Pages owned by a business portfolio
 SCOPES = "instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement,business_management"
 LONG_LIVED_S = 60 * 86400        # Meta often leaves expires_in out of long-lived user tokens
@@ -54,12 +57,6 @@ class Config:
         """The listed redirect URI whose host is `host`, else the first. Never a value from the request."""
         host = host.split(",")[0].strip().lower().rsplit(":", 1)[0] if host else ""
         return next((u for u in self.redirect_uris if urlparse(u).hostname == host), self.redirect_uris[0])
-
-
-def public_base(redirect_uri: str) -> str:
-    """https://clipbros.app: where Meta can fetch a reel from (same host as the redirect)."""
-    u = urlparse(redirect_uri)
-    return f"{u.scheme}://{u.netloc}"
 
 
 def authorize_url(cfg: Config, state: str, redirect_uri: str) -> str:
@@ -152,12 +149,31 @@ class InstagramClient:
                              access_token=tok.access_token)
         return {**me, "user_id": tok.user_id}
 
-    async def create_reel(self, tok: Token, ig_id: str, video_url: str, caption: str,
-                          share_to_feed: bool = True) -> str:
-        form = {"media_type": "REELS", "video_url": video_url, "caption": caption[:2200],
+    async def create_reel(self, tok: Token, ig_id: str, caption: str, share_to_feed: bool = True) -> str:
+        """An empty reel container that takes the video through a resumable upload."""
+        form = {"media_type": "REELS", "upload_type": "resumable", "caption": caption[:2200],
                 "share_to_feed": "true" if share_to_feed else "false", "access_token": tok.access_token}
         async with self.http.post(f"{GRAPH}/{VERSION}/{ig_id}/media", data=form) as r:
             return str((await self._json(r))["id"])
+
+    async def upload_video(self, tok: Token, container: str, path: Path) -> None:
+        """Send the reel file straight to Meta, so Meta never has to download it from this app."""
+        size = path.stat().st_size
+        headers = {"Authorization": f"OAuth {tok.access_token}", "offset": "0", "file_size": str(size)}
+        timeout = aiohttp.ClientTimeout(total=UPLOAD_TIMEOUT_S)
+        with path.open("rb") as f:
+            async with self.http.post(f"{RUPLOAD}/ig-api-upload/{VERSION}/{container}", data=f,
+                                      headers=headers, timeout=timeout) as r:
+                try:
+                    body = await r.json(content_type=None)
+                except ValueError:
+                    raise InstagramError(f"Video upload failed: HTTP {r.status}: {(await r.text())[:200]}")
+        if not (isinstance(body, dict) and body.get("success")):
+            info = body.get("debug_info") if isinstance(body, dict) else None
+            if isinstance(info, dict):
+                raise InstagramError(f"Video upload failed: {info.get('type', 'error')}: {info.get('message', '')}")
+            _check(body if isinstance(body, dict) else {})
+            raise InstagramError(f"Video upload failed: {str(body)[:200]}")
 
     async def container_status(self, tok: Token, container: str) -> dict:
         params = {"fields": "status_code,status", "access_token": tok.access_token}

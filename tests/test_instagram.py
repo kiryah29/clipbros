@@ -50,6 +50,14 @@ def fake_graph(calls, pages=({"id": "p1"}, {"id": "p2"})):
         calls["media"] = dict(await req.post())
         return web.json_response({"id": "c1"})
 
+    async def rupload(req):
+        calls.setdefault("upload", []).append({"container": req.match_info["c"], "body": await req.read(),
+                                               **{k: req.headers.get(k) for k in ("Authorization", "offset", "file_size")}})
+        if calls.get("upload_fails"):
+            return web.json_response({"debug_info": {"retriable": False, "type": "ProcessingFailedError",
+                                                     "message": "unauthorized user request"}})
+        return web.json_response({"success": True, "message": "Upload successful."})
+
     async def publish(req):
         calls.setdefault("publish", []).append(dict(await req.post()))
         return web.json_response({"id": "m1"})
@@ -58,7 +66,7 @@ def fake_graph(calls, pages=({"id": "p1"}, {"id": "p2"})):
     v = ig.VERSION
     app.add_routes([web.get(f"/{v}/oauth/access_token", oauth), web.get(f"/{v}/me/accounts", accounts),
                     web.post(f"/{v}/{{ig}}/media", media), web.post(f"/{v}/{{ig}}/media_publish", publish),
-                    web.get(f"/{v}/{{id}}", node)])
+                    web.post(f"/ig-api-upload/{v}/{{c}}", rupload), web.get(f"/{v}/{{id}}", node)])
     return app
 
 
@@ -89,6 +97,7 @@ def test_connect_review_and_post_a_reel(tmp_path, monkeypatch):
         await gs.start()
         gbase = f"http://127.0.0.1:{gs._server.sockets[0].getsockname()[1]}"
         monkeypatch.setattr(ig, "GRAPH", gbase)
+        monkeypatch.setattr(ig, "RUPLOAD", gbase)
         app = build_app(TT, tmp_path / "q.db", tmp_path / "tiktok_token.json",
                         password_hash=hash_password("pw", 1000), allow_posting=True,
                         control_dir=tmp_path / "control", ig_cfg=IG)
@@ -115,14 +124,9 @@ def test_connect_review_and_post_a_reel(tmp_path, monkeypatch):
             out["no_consent"] = await (await c.post(clip + "/post", data={"caption": "x"})).text()
             out["posting"] = await (await c.post(clip + "/post", data={
                 "caption": "hi", "share_to_feed": "on", "consent": "on"})).text()
-            video = urlparse(calls["media"]["video_url"]).path
-            async with aiohttp.ClientSession() as meta:      # Meta's servers: not signed in
-                out["meta_fetch"] = await (await meta.get(base + video)).read()
             out["s1"] = await (await c.get(base + "/instagram/status/c1")).json()
             out["s2"] = await (await c.get(base + "/instagram/status/c1")).json()
             out["s3"] = await (await c.get(base + "/instagram/status/c1")).json()
-            async with aiohttp.ClientSession() as meta:
-                out["after"] = (await meta.get(base + video)).status
             out["clips_after"] = await (await c.get(base + "/clips")).text()
         await r.cleanup()
         await g.cleanup()
@@ -143,11 +147,12 @@ def test_connect_review_and_post_a_reel(tmp_path, monkeypatch):
     assert "Nick: &quot;DUDE DUDE DUDE&quot;" in out["review"] and "name='consent'" in out["review"]
     assert "Not posted" in out["no_consent"] and "processing" in out["posting"]
     assert calls["media"]["media_type"] == "REELS" and calls["media"]["share_to_feed"] == "true"
-    assert calls["media"]["video_url"].startswith("https://clipbros.test/ig/media/")
-    assert out["meta_fetch"] == b"reel-bytes"
+    assert calls["media"]["upload_type"] == "resumable" and "video_url" not in calls["media"]
+    up, = calls["upload"]                                        # the app sent the file itself
+    assert up["container"] == "c1" and up["body"] == b"reel-bytes"
+    assert up["Authorization"] == "OAuth page-token" and up["offset"] == "0" and up["file_size"] == "10"
     assert out["s1"]["status"] == "IN_PROGRESS" and out["s2"]["permalink"].endswith("/reel/abc/")
     assert out["s3"]["status"] == "PUBLISHED" and len(calls["publish"]) == 1   # published once
-    assert out["after"] == 404                                   # the public link is gone
     r = ClipQueue(run_dir / "queue.db").get(cid).receipt
     assert r["posted_to"]["instagram"] == "https://www.instagram.com/reel/abc/"
     assert "Post to Instagram" not in out["clips_after"] and "On Instagram" in out["clips_after"]
@@ -249,3 +254,27 @@ def test_graph_errors_are_readable():
         ig._check({"error": {"message": "Invalid OAuth access token.", "code": 190}})
     except ig.InstagramError as ex:
         assert "Invalid OAuth access token." in str(ex) and "190" in str(ex)
+
+
+def test_failed_video_upload_is_a_readable_error(tmp_path, monkeypatch):
+    calls = {"upload_fails": True}
+    reel = tmp_path / "reel.mp4"
+    reel.write_bytes(b"reel-bytes")
+
+    async def run():
+        g = web.AppRunner(fake_graph(calls))
+        await g.setup()
+        gs = web.TCPSite(g, "127.0.0.1", 0)
+        await gs.start()
+        monkeypatch.setattr(ig, "RUPLOAD", f"http://127.0.0.1:{gs._server.sockets[0].getsockname()[1]}")
+        tok = ig.Token({"access_token": "page-token", "user_id": "1784"})
+        async with aiohttp.ClientSession() as http:
+            try:
+                await ig.InstagramClient(IG, http).upload_video(tok, "c1", reel)
+            except ig.InstagramError as ex:
+                return str(ex)
+            finally:
+                await g.cleanup()
+
+    msg = asyncio.run(run())
+    assert msg == "Video upload failed: ProcessingFailedError: unauthorized user request"

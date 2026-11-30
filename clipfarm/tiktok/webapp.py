@@ -23,7 +23,7 @@ from .. import brand
 from ..control import COOKIE, ControlPages, RunManager, Sessions, auth_middleware
 from ..hooklab import HookLabPages
 from ..instagram import api as ig_api
-from ..instagram.webapp import MEDIA_RE, InstagramPages
+from ..instagram.webapp import InstagramPages
 from ..dashboard import DashboardPage
 from ..posting import ConnectionsPage, Poster, PostQueue, PostsPages
 from ..queue import ClipQueue
@@ -426,14 +426,13 @@ def build_app(cfg: Config, db_path: Path, token_path: Path, password_hash: str |
     lab = HookLabPages(runs, page)
     bg: dict[str, asyncio.Task] = {}
     public = re.compile(r"^/(|index\.html|terms(\.html)?|privacy(\.html)?|tiktok[A-Za-z0-9]+\.txt|signin)$")
-    media = re.compile(MEDIA_RE)
 
     def is_public(path: str) -> bool:
         if public.match(path) or path == redirect_path:
-            return True     # Meta's servers fetch the reel and Instagram calls back, both signed out
+            return True     # Instagram calls back here signed out
         if tube and path in tube.redirect_paths:
             return True     # Google sends the browser back here before the app knows who it is
-        return bool(insta and (path in insta.redirect_paths or media.match(path)))
+        return bool(insta and path in insta.redirect_paths)
 
     app = web.Application(middlewares=[auth_middleware(sessions, is_public)])
     app["poster"] = poster
