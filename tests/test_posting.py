@@ -191,3 +191,85 @@ def test_tiktok_auto_post_uses_saved_choices(tmp_path, monkeypatch):
     assert info["disable_duet"] is True and info["disable_stitch"] is True   # duet off on the account
     assert info["title"].startswith('Nick: "DUDE DUDE DUDE"')
     assert url == "https://www.tiktok.com/@bob" and receipt["posted_to"]["tiktok"] == url
+
+
+def test_connections_page_shows_accounts_and_disconnects(tmp_path, monkeypatch):
+    calls = {}
+
+    async def run():
+        g = web.AppRunner(fake_graph(calls))
+        await g.setup()
+        gs = web.TCPSite(g, "127.0.0.1", 0)
+        await gs.start()
+        monkeypatch.setattr(ig, "GRAPH", f"http://127.0.0.1:{gs._server.sockets[0].getsockname()[1]}")
+        store = ig.TokenStore(tmp_path / "instagram_token.json")
+        store.save(ig.Token({"access_token": "page-token", "user_id": "1784", "expires_in": 9999}))
+        app = build_app(TT, tmp_path / "q.db", tmp_path / "tiktok_token.json",
+                        password_hash=hash_password("pw", 1000), allow_posting=True,
+                        control_dir=tmp_path / "control", ig_cfg=IG, post_loop=False)
+        r = web.AppRunner(app)
+        await r.setup()
+        s = web.TCPSite(r, "127.0.0.1", 0)
+        await s.start()
+        base = f"http://127.0.0.1:{s._server.sockets[0].getsockname()[1]}"
+        out = {}
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as c:
+            out["anon"] = (await c.get(base + "/control/connections", allow_redirects=False)).status
+            out["privacy"] = (await c.get(base + "/privacy", allow_redirects=False)).status
+            await c.post(base + "/signin", data={"password": "pw"})
+            out["page"] = await (await c.get(base + "/control/connections")).text()
+            lo = await c.post(base + "/instagram/logout", data={"next": "/control/connections"},
+                              allow_redirects=False)
+            out["back"] = lo.headers["Location"]
+            out["evil"] = (await c.post(base + "/youtube/logout", data={"next": "https://evil.test"},
+                                        allow_redirects=False)).headers["Location"]
+            out["gone"] = store.load() is None
+            out["after"] = await (await c.get(base + "/control/connections")).text()
+        await r.cleanup()
+        await g.cleanup()
+        return out
+
+    out = asyncio.run(run())
+    assert out["anon"] == 302 and out["privacy"] == 200
+    page = out["page"]
+    assert "Instagram</b> <span class='badge'>connected" in page and "@" in page
+    assert "TikTok</b> <span class='badge'>not connected" in page and "href='/login'" in page
+    assert "YouTube</b> <span class='badge'>not set up" in page
+    assert out["back"] == "/control/connections" and out["evil"] == "/youtube" and out["gone"]
+    assert "Instagram</b> <span class='badge'>not connected" in out["after"]
+    assert "Auto posting is on, so queued clips will fail on Instagram" in out["after"]
+
+
+def test_dashboard_tiles_after_sign_in(tmp_path):
+    rid, cid, run_dir = make_run(tmp_path)
+    held = add_clip(run_dir, "held one")
+    q = ClipQueue(run_dir / "queue.db")
+    q.update(held, status="held")
+    q.db.close()
+
+    async def run():
+        app = build_app(TT, tmp_path / "q.db", tmp_path / "tiktok_token.json",
+                        password_hash=hash_password("pw", 1000), allow_posting=True,
+                        control_dir=tmp_path / "control", ig_cfg=IG, post_loop=False)
+        r = web.AppRunner(app)
+        await r.setup()
+        s = web.TCPSite(r, "127.0.0.1", 0)
+        await s.start()
+        base = f"http://127.0.0.1:{s._server.sockets[0].getsockname()[1]}"
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as c:
+            anon = (await c.get(base + "/dashboard", allow_redirects=False)).status
+            signin = await c.post(base + "/signin", data={"password": "pw"}, allow_redirects=False)
+            await c.post(f"{base}/runs/{rid}/clip/{cid}/approve")
+            page = await (await c.get(base + "/dashboard")).text()
+        await r.cleanup()
+        return anon, signin.headers["Location"], page
+
+    anon, landing, page = asyncio.run(run())
+    assert anon == 302 and landing == "/dashboard"
+    for href in ("/control", "/control/posts?status=crafted", "/control/posts", "/control/connections",
+                 "/clips", "/hooklab"):
+        assert f"class='tile' href='{href}'" in page
+    assert "1 held by the nudity check" in page
+    assert "<h3>Posts</h3><div class='big'>1</div>" in page          # the approved clip waits in the queue
+    assert "<h3>Connections</h3><div class='big'>0/3</div>" in page
+    assert "Auto on but not connected: Instagram, YouTube" in page

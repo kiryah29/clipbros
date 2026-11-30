@@ -24,7 +24,8 @@ from ..control import COOKIE, ControlPages, RunManager, Sessions, auth_middlewar
 from ..hooklab import HookLabPages
 from ..instagram import api as ig_api
 from ..instagram.webapp import MEDIA_RE, InstagramPages
-from ..posting import Poster, PostQueue, PostsPages
+from ..dashboard import DashboardPage
+from ..posting import ConnectionsPage, Poster, PostQueue, PostsPages
 from ..queue import ClipQueue
 from ..youtube import api as yt_api
 from ..youtube.webapp import YouTubePages
@@ -46,7 +47,8 @@ def page(title: str, body: str, status: int = 200) -> web.Response:
            f"<meta name='viewport' content='width=device-width,initial-scale=1'><title>{html.escape(title)}</title>"
            f"{brand.FONTS_LINK}<style>{CSS}</style></head><body>"
            f"<header>{brand.logo_html().replace('{home}', '/')}<span class='label'>Clip bros app</span></header>{body}"
-           f"<p class='mut'><a href='/control'>Control</a> &middot; <a href='/control/posts'>Posts</a> &middot; "
+           f"<p class='mut'><a href='/dashboard'>Dashboard</a> &middot; <a href='/control'>Control</a> &middot; <a href='/control/posts'>Posts</a> &middot; "
+           f"<a href='/control/connections'>Connections</a> &middot; "
            f"<a href='/clips'>Clips</a> &middot; "
            f"<a href='/hooklab'>Hook lab</a> &middot; "
            f"<a href='{LEGAL}terms.html'>Terms</a> &middot; "
@@ -212,13 +214,26 @@ class App:
         self.store.save(tok)
         raise web.HTTPFound("/tiktok")
 
+    async def account(self) -> dict:
+        """Who is connected, for the Connections page."""
+        tok = await self.token()
+        if not tok:
+            return {"set_up": True, "connected": False}
+        try:
+            u = await self.client().user_info(tok)
+        except TikTokError as ex:
+            return {"set_up": True, "connected": True, "error": str(ex)}
+        return {"set_up": True, "connected": True, "name": u.get("display_name", "Connected account"),
+                "avatar": u.get("avatar_url", "")}
+
     async def logout(self, request: web.Request) -> web.Response:
         self.store.clear()
-        raise web.HTTPFound("/tiktok")
+        raise web.HTTPFound(back_to(await request.post(), "/tiktok"))
 
     async def static_doc(self, request: web.Request) -> web.StreamResponse:
         """Serve the terms/privacy/home pages and TikTok verification files from docs/ on the app's own domain."""
-        p = DOCS / request.match_info["name"]
+        name = request.match_info["name"]
+        p = DOCS / (name if "." in name else name + ".html")
         if not p.is_file():
             raise web.HTTPNotFound()
         return web.FileResponse(p)
@@ -408,8 +423,9 @@ def build_app(cfg: Config, db_path: Path, token_path: Path, password_hash: str |
         elif status == "rejected":
             posts.rejected(rid, cid)
     pages.on_mark = on_mark
+    lab = HookLabPages(runs, page)
     bg: dict[str, asyncio.Task] = {}
-    public = re.compile(r"^/(|index\.html|terms\.html|privacy\.html|tiktok[A-Za-z0-9]+\.txt|signin)$")
+    public = re.compile(r"^/(|index\.html|terms(\.html)?|privacy(\.html)?|tiktok[A-Za-z0-9]+\.txt|signin)$")
     media = re.compile(MEDIA_RE)
 
     def is_public(path: str) -> bool:
@@ -444,8 +460,10 @@ def build_app(cfg: Config, db_path: Path, token_path: Path, password_hash: str |
     app.add_routes([
         web.get("/", home), web.get(redirect_path, app_state.callback),
         web.get(r"/{name:(?:index|terms|privacy)\.html}", app_state.static_doc),
+        web.get(r"/{name:terms|privacy}", app_state.static_doc),   # short links (Google consent screen)
         web.get(r"/{name:tiktok[A-Za-z0-9]+\.txt}", app_state.static_doc),
-        *pages.routes(), *HookLabPages(runs, page).routes(), *posts.routes(),
+        *pages.routes(), *lab.routes(), *posts.routes(),
+        *DashboardPage(runs, page, posts, queue, posts.connected, lab.picks).routes(),
     ])
     if allow_posting:   # owner-only switch (CONTROL_ALLOW_POSTING=1 in .env)
         app.add_routes([
@@ -456,5 +474,7 @@ def build_app(cfg: Config, db_path: Path, token_path: Path, password_hash: str |
             web.get(r"/runs/{rid}/clip/{cid:\d+}/tiktok", app_state.review),
             web.post(r"/runs/{rid}/clip/{cid:\d+}/tiktok/post", app_state.post),
             *insta.routes(), *tube.routes(),
+            *ConnectionsPage(page, {"instagram": insta.account, "tiktok": app_state.account,
+                                    "youtube": tube.account}, queue).routes(),
         ])
     return app

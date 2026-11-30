@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 
 from aiohttp import web
 
+from ..posting import back_to
+
 from .api import Config, InstagramClient, InstagramError, Token, TokenStore, authorize_url, public_base
 
 e = html.escape
@@ -114,9 +116,24 @@ class InstagramPages:
             return self.page("Login failed", f"<p class='err'>{e(str(ex))}</p>")
         raise web.HTTPFound("/instagram")
 
+    async def account(self) -> dict:
+        """Who is connected, for the Connections page."""
+        if not self.cfg:
+            return {"set_up": False}
+        tok = await self.token()
+        if not tok:
+            return {"set_up": True, "connected": False}
+        try:
+            me = await self.client().me(tok)
+        except InstagramError as ex:
+            return {"set_up": True, "connected": True, "error": str(ex)}
+        return {"set_up": True, "connected": True, "name": "@" + me.get("username", ""),
+                "avatar": me.get("profile_picture_url", ""),
+                "detail": "login valid until " + time.strftime("%d %b %Y", time.localtime(tok.expires_at))}
+
     async def logout(self, request: web.Request) -> web.Response:
         self.store.clear()
-        raise web.HTTPFound("/instagram")
+        raise web.HTTPFound(back_to(await request.post(), "/instagram"))
 
     # -- review and post ------------------------------------------------------------
     def _clip(self, request: web.Request):
