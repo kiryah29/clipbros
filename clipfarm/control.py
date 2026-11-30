@@ -341,7 +341,7 @@ class ControlPages:
 
     async def signin(self, request: web.Request) -> web.Response:
         if self.sessions.valid(request.cookies.get(COOKIE)):
-            raise web.HTTPFound("/control")
+            raise web.HTTPFound("/dashboard")
         return self.page("Sign in", "<h2>Sign in</h2>" + self._signin_form())
 
     async def signin_post(self, request: web.Request) -> web.Response:
@@ -358,7 +358,7 @@ class ControlPages:
             self.limiter.fail(ip)
             return self.page("Sign in", "<h2>Sign in</h2>" + self._signin_form("<p class='err'>Wrong password.</p>"),
                              status=401)
-        resp = web.HTTPFound("/control")
+        resp = web.HTTPFound("/dashboard")
         https = request.secure or request.headers.get("X-Forwarded-Proto") == "https"
         resp.set_cookie(COOKIE, self.sessions.new(), max_age=SESSION_S, httponly=True, samesite="Lax",
                         secure=https, path="/")
@@ -416,7 +416,8 @@ class ControlPages:
  <label>Minutes (1-{MAX_MINUTES})<input type='number' name='minutes' min='1' max='{MAX_MINUTES}' value='30' required></label>
  <p><button>Start run</button></p>
  <p class='mut'>Up to {MAX_RUNNING} runs at once; extra runs wait in line. Nothing is posted anywhere.</p></form>
-<p><a class='btn ghost' href='/control/posts'>Posts: queue and where each clip went &rarr;</a></p>
+<p class='row'><a class='btn ghost' href='/control/posts'>Posts: queue and where each clip went &rarr;</a>
+<a class='btn ghost' href='/control/connections'>Connections &rarr;</a></p>
 <h2>Runs</h2><div id='runs'>{self.runs_html()}</div>
 <h2>Saved streamers</h2>{self.streamers_html()}
 <script>setInterval(async()=>{{const r=await fetch('/control/runs');

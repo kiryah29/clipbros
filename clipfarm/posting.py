@@ -51,6 +51,12 @@ TAB_LABELS = {"": "All", "crafted": "To review", "held": "Held", "approved": "Ap
 PostFn = Callable[[str, int, dict], Awaitable[str]]
 
 
+def back_to(form, default: str) -> str:
+    """Where a Disconnect button sends you after: back to Connections, or the platform's page."""
+    nxt = str(form.get("next", "")) if form else ""
+    return nxt if nxt == "/control/connections" else default
+
+
 def _key(rid: str, cid: int) -> str:
     return f"{rid}/{cid}"
 
@@ -295,6 +301,59 @@ border:1px solid var(--line);white-space:nowrap;text-decoration:none;color:var(-
 </style>"""
 
 
+LOGIN = {"instagram": "/instagram/login", "tiktok": "/login", "youtube": "/youtube/login"}
+LOGOUT = {"instagram": "/instagram/logout", "tiktok": "/logout", "youtube": "/youtube/logout"}
+ENV = {"instagram": "INSTAGRAM_APP_ID", "tiktok": "TIKTOK_CLIENT_KEY", "youtube": "YOUTUBE_CLIENT_ID"}
+
+
+class ConnectionsPage:
+    """/control/connections: which account is connected per platform, with Connect / Disconnect."""
+
+    def __init__(self, page, accounts: dict[str, Callable[[], Awaitable[dict]]], queue: PostQueue | None = None):
+        self.page, self.accounts, self.queue = page, accounts, queue
+
+    async def _card(self, p: str) -> str:
+        fn = self.accounts.get(p)
+        try:
+            a = await fn() if fn else {"set_up": False}
+        except Exception as ex:   # noqa: BLE001  one platform failing must not break the page
+            a = {"set_up": True, "connected": True, "error": str(ex)}
+        name = LABELS[p]
+        auto = bool(self.queue and self.queue.settings["auto"].get(p))
+        auto_txt = (" &middot; auto posting <b>on</b>" if auto else " &middot; auto posting off") if self.queue else ""
+        if not a.get("set_up"):
+            return (f"<div class='card'><b>{name}</b> <span class='badge'>not set up</span><br>"
+                    f"<span class='mut'>Add the {name} keys ({ENV[p]} and the rest, see the README) to .env and restart.</span></div>")
+        if not a.get("connected"):
+            warn = ("<br><span class='err'>Auto posting is on, so queued clips will fail on "
+                    f"{name} until you connect.</span>" if auto else "")
+            return (f"<div class='card row'><div><b>{name}</b> <span class='badge'>not connected</span>"
+                    f"<br><span class='mut'>Nothing is posted here.{auto_txt}</span>{warn}</div>"
+                    f"<a class='btn' style='margin-left:auto' href='{LOGIN[p]}'>Connect</a></div>")
+        av = f"<img class='av' src='{e(a['avatar'])}' alt=''>" if a.get("avatar") else ""
+        who = (f"<b>{e(a.get('name', ''))}</b>" + (f" <span class='mut'>{e(a['detail'])}</span>" if a.get("detail") else "")
+               if a.get("name") else "")
+        err = (f"<br><span class='err'>Connected, but {name} answered: {e(a['error'][:200])}. "
+               "Disconnect and connect again if this stays.</span>" if a.get("error") else "")
+        return (f"<div class='card row'>{av}<div><b>{name}</b> <span class='badge'>connected</span><br>{who}"
+                f"<br><span class='mut'>{auto_txt.lstrip(' &middot;')}</span>{err}</div>"
+                f"<form method='post' action='{LOGOUT[p]}' style='margin-left:auto' "
+                f"onsubmit=\"return confirm('Disconnect {name}? Auto posting to {name} stops until you connect again.')\">"
+                "<input type='hidden' name='next' value='/control/connections'>"
+                "<button class='ghost'>Disconnect</button></form></div>")
+
+    async def index(self, request: web.Request) -> web.Response:
+        cards = await asyncio.gather(*(self._card(p) for p in PLATFORMS))
+        body = (CSS + "<p><a href='/dashboard'>&larr; Dashboard</a> &middot; <a href='/control/posts'>Posts</a></p>"
+                "<h2>Connections</h2><p class='mut'>The accounts ClipBros posts to. Disconnect removes the "
+                "login from this app; to take away access completely, also remove ClipBros in the "
+                "platform's own settings (connected apps).</p>" + "".join(cards))
+        return self.page("Connections", body)
+
+    def routes(self) -> list:
+        return [web.get("/control/connections", self.index)]
+
+
 class PostsPages:
     """/control/posts: the post queue, where each clip went, and every clip by status."""
 
@@ -362,7 +421,7 @@ class PostsPages:
         modes = " &middot; ".join(
             f"{LABELS[p]} <b>{'auto' if s['auto'][p] and q.ready(p) else 'by hand'}</b>"
             + ("" if self.connected.get(p, lambda: True)() else
-               f" <a href='{CONNECT[p]}' class='err'>(not connected)</a>")
+               " <a href='/control/connections' class='err'>(not connected)</a>")
             for p in PLATFORMS)
         paused = "<p class='err'><b>Paused:</b> nothing is posted until you turn it back on.</p>" if s["paused"] else ""
         tt_note = ("<p class='err'>TikTok auto is on, but pick who can view the posts first.</p>"
@@ -448,7 +507,8 @@ class PostsPages:
         nxt = f"/control/posts{f'?status={tab}' if tab else ''}"
         shown = [(r, c) for r, c in clips if not tab or c.status == tab][:150]
         rows = "".join(self._clip_row(r, c, nxt) for r, c in shown) or "<p class='mut'>No clips here.</p>"
-        body = (CSS + "<p><a href='/control'>&larr; Control</a></p><h2>Post queue</h2>"
+        body = (CSS + "<p><a href='/dashboard'>&larr; Dashboard</a> &middot; "
+                "<a href='/control/connections'>Connections</a></p><h2>Post queue</h2>"
                 + self._queue_html(now) + f"<h2>All clips</h2><div class='tabs'>{tabs}</div>{rows}")
         return self.page("Posts", body)
 

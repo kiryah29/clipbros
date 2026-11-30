@@ -14,6 +14,8 @@ from urllib.parse import urlparse
 
 from aiohttp import web
 
+from ..posting import back_to
+
 from .api import PRIVACY, Config, Token, TokenStore, YouTubeClient, YouTubeError, authorize_url, short_url, shorts_title
 
 e = html.escape
@@ -113,9 +115,23 @@ class YouTubePages:
             return self.page("Login failed", f"<p class='err'>{e(str(ex))}</p>")
         raise web.HTTPFound("/youtube")
 
+    async def account(self) -> dict:
+        """Who is connected, for the Connections page."""
+        if not self.cfg:
+            return {"set_up": False}
+        tok = await self.token()
+        if not tok:
+            return {"set_up": True, "connected": False}
+        try:
+            ch = await self.client().channel(tok)
+        except YouTubeError as ex:
+            return {"set_up": True, "connected": True, "error": str(ex)}
+        return {"set_up": True, "connected": True, "name": ch.get("title", ""),
+                "avatar": ch.get("thumbnail", ""), "detail": ch.get("handle", "")}
+
     async def logout(self, request: web.Request) -> web.Response:
         self.store.clear()
-        raise web.HTTPFound("/youtube")
+        raise web.HTTPFound(back_to(await request.post(), "/youtube"))
 
     # -- review and post ------------------------------------------------------------
     def _clip(self, request: web.Request):
