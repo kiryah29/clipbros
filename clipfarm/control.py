@@ -22,6 +22,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlencode
 
 from aiohttp import web
 
@@ -39,6 +40,10 @@ SESSION_S = 12 * 3600
 COOKIE = "cb_session"
 ACTIVE = ("waiting", "running")
 e = html.escape
+
+
+def _qs(params: dict) -> str:
+    return f"?{urlencode(params)}" if params else ""
 
 
 # --------------------------------------------------------------------------- auth
@@ -464,12 +469,17 @@ class ControlPages:
 
     async def clips(self, request: web.Request) -> web.Response:
         only = request.query.get("run")
+        show_rejected = request.query.get("rejected") == "1"
         runs = sorted(self.runs.runs.values(), key=lambda r: r["created"], reverse=True)
         out = []
+        hidden = 0   # rejected clips in the runs shown
         for r in runs:
             if only and r["id"] != only:
                 continue
             clips = [c for c in self.runs.clips(r["id"]) if c.reel_path]
+            hidden += sum(c.status == "rejected" for c in clips)
+            if not show_rejected:
+                clips = [c for c in clips if c.status != "rejected"]
             if not clips:
                 continue
             when = time.strftime("%d %b %H:%M", time.localtime(r["started"] or r["created"]))
@@ -508,7 +518,14 @@ class ControlPages:
                     f"<form method='post' action='{url}/approve'><button>Approve</button></form>"
                     f"<form method='post' action='{url}/reject'><button class='ghost'>Reject</button></form></div></div>")
         body = "".join(out) or "<p class='mut'>No finished clips yet.</p>"
-        return self.page("Clips", "<p><a href='/control'>&larr; Control</a></p>" + body)
+        qs = {"run": only} if only else {}
+        toggle = ""
+        if show_rejected:
+            toggle = f" &middot; <a href='/clips{e(_qs(qs))}'>hide rejected</a>"
+        elif hidden:
+            toggle = (f" &middot; <a href='/clips{e(_qs({**qs, 'rejected': '1'}))}'>"
+                      f"show rejected ({hidden})</a>")
+        return self.page("Clips", f"<p><a href='/control'>&larr; Control</a>{toggle}</p>" + body)
 
     async def video(self, request: web.Request) -> web.StreamResponse:
         rid = self._rid(request)
@@ -544,8 +561,9 @@ class ControlPages:
                 f"<form method='post' action='{url}/reject'><input type='hidden' name='next' value='{e(nxt)}'>"
                 "<button class='ghost'>Reject</button></form>"
                 f"<a class='btn ghost' href='{e(nxt)}'>Back</a></div>"), status=409)
-        self.runs.set_status(rid, cid, action + "d")
-        self.on_mark(rid, cid, action + "d")
+        status = {"approve": "approved", "reject": "rejected"}[action]
+        self.runs.set_status(rid, cid, status)
+        self.on_mark(rid, cid, status)
         raise web.HTTPFound(nxt)
 
     def routes(self) -> list:

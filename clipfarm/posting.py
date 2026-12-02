@@ -503,11 +503,12 @@ class PostsPages:
         tab = tab if tab in STATUSES else ""
         clips = self._all_clips()
         counts = {s: sum(c.status == s for _, c in clips) for s in STATUSES}
+        counts[""] = sum(c.status != "rejected" for _, c in clips)   # "All" leaves rejected clips out
         tabs = "".join(
             f"<a class='{'on' if tab == s else ''}' href='/control/posts{f'?status={s}' if s else ''}'>"
-            f"{TAB_LABELS[s]} {len(clips) if not s else counts[s]}</a>" for s in ("",) + STATUSES)
+            f"{TAB_LABELS[s]} {counts[s]}</a>" for s in ("",) + STATUSES)
         nxt = f"/control/posts{f'?status={tab}' if tab else ''}"
-        shown = [(r, c) for r, c in clips if not tab or c.status == tab][:150]
+        shown = [(r, c) for r, c in clips if c.status == tab or (not tab and c.status != "rejected")][:150]
         rows = "".join(self._clip_row(r, c, nxt) for r, c in shown) or "<p class='mut'>No clips here.</p>"
         body = (CSS + "<p><a href='/dashboard'>&larr; Dashboard</a> &middot; "
                 "<a href='/control/connections'>Connections</a></p><h2>Post queue</h2>"
