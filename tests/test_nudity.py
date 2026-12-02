@@ -175,6 +175,23 @@ def test_pipeline_holds_or_blurs(tmp_path, monkeypatch, decision, status):
     assert c.status == status
     assert c.receipt["nudity"] == result and c.receipt["hook"] == "h"
     assert seen["censor"] == result["ranges"]
+    assert bool(c.receipt["hold_reasons"]) == (status == "held")
+
+
+def test_game_moment_marked_for_safety_review_is_held(tmp_path, monkeypatch):
+    """gta6.yaml marks gore `safety: review`: a clean nudity check must not let it through."""
+    monkeypatch.setattr(engine, "render_reel", lambda *a, **k: None)
+    monkeypatch.setattr(engine, "pick_facecam", lambda *a, **k: (None, "none"))
+    q = ClipQueue(tmp_path / "q.db")
+    cid = q.add("x", "twitch", 0, 30, 50, {"hook": "h", "safety_review": True,
+                                           "moment": {"label": "graphic violence (review)"}},
+                raw_path=str(tmp_path / "1_raw.mp4"))
+    engine.craft_clip(q, cid, {**CFG, "reel": {**CFG["reel"], "transcriber": "none"}}, None,
+                      words=[], nudity_check=lambda path, cfg, **k: {"decision": "clean", "ranges": [],
+                                                                     "why": "ok"})
+    c = q.get(cid)
+    assert c.status == "held"
+    assert c.receipt["hold_reasons"] == ["game profile marks graphic violence (review) for safety review"]
 
 
 MODEL = nudity.model_path(NCFG)

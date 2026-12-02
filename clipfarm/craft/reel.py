@@ -15,6 +15,7 @@ word captions/CTA are burned in from an ASS file; optional music is ducked under
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from pathlib import Path
 
@@ -58,6 +59,11 @@ def loudnorm_filter(raw: Path, lead: float, dur: float, cfg: dict) -> str:
                        capture_output=True, text=True)
     try:
         m = json.loads(r.stderr[r.stderr.rindex("{"):r.stderr.rindex("}") + 1])
+        keys = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+        if not all(math.isfinite(float(m[k])) for k in keys):
+            # silence measures as -inf: ffmpeg rejects it as a value, and one-pass loudnorm
+            # turns silence into NaN that the AAC encoder refuses. Nothing to normalise.
+            return f"{comp},aresample=48000"
         base += (f":measured_I={m['input_i']}:measured_TP={m['input_tp']}"
                  f":measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}"
                  f":offset={m['target_offset']}:linear=true")

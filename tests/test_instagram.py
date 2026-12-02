@@ -101,6 +101,7 @@ def test_connect_review_and_post_a_reel(tmp_path, monkeypatch):
         app = build_app(TT, tmp_path / "q.db", tmp_path / "tiktok_token.json",
                         password_hash=hash_password("pw", 1000), allow_posting=True,
                         control_dir=tmp_path / "control", ig_cfg=IG)
+        app["poster"].posters["instagram"].__self__.poll_s = 0.01
         r = web.AppRunner(app)
         await r.setup()
         s = web.TCPSite(r, "127.0.0.1", 0)
@@ -124,9 +125,15 @@ def test_connect_review_and_post_a_reel(tmp_path, monkeypatch):
             out["no_consent"] = await (await c.post(clip + "/post", data={"caption": "x"})).text()
             out["posting"] = await (await c.post(clip + "/post", data={
                 "caption": "hi", "share_to_feed": "on", "consent": "on"})).text()
+            # nobody polls (the page was closed): the app publishes the reel on its own
+            for _ in range(200):
+                if (ClipQueue(run_dir / "queue.db").get(cid).receipt.get("posted_to") or {}).get("instagram"):
+                    break
+                await asyncio.sleep(0.02)
             out["s1"] = await (await c.get(base + "/instagram/status/c1")).json()
+            out["again"] = await (await c.post(clip + "/post", data={
+                "caption": "hi", "consent": "on"})).text()
             out["s2"] = await (await c.get(base + "/instagram/status/c1")).json()
-            out["s3"] = await (await c.get(base + "/instagram/status/c1")).json()
             out["clips_after"] = await (await c.get(base + "/clips")).text()
         await r.cleanup()
         await g.cleanup()
@@ -151,8 +158,9 @@ def test_connect_review_and_post_a_reel(tmp_path, monkeypatch):
     up, = calls["upload"]                                        # the app sent the file itself
     assert up["container"] == "c1" and up["body"] == b"reel-bytes"
     assert up["Authorization"] == "OAuth page-token" and up["offset"] == "0" and up["file_size"] == "10"
-    assert out["s1"]["status"] == "IN_PROGRESS" and out["s2"]["permalink"].endswith("/reel/abc/")
-    assert out["s3"]["status"] == "PUBLISHED" and len(calls["publish"]) == 1   # published once
+    assert out["s1"]["status"] == "PUBLISHED" and out["s1"]["permalink"].endswith("/reel/abc/")
+    assert out["s2"] == out["s1"] and len(calls["publish"]) == 1               # published once
+    assert "Already posting" in out["again"] and len(calls["upload"]) == 1     # no second post
     r = ClipQueue(run_dir / "queue.db").get(cid).receipt
     assert r["posted_to"]["instagram"] == "https://www.instagram.com/reel/abc/"
     assert "Post to Instagram" not in out["clips_after"] and "On Instagram" in out["clips_after"]

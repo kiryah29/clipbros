@@ -99,6 +99,9 @@ def main(argv: list[str] | None = None) -> None:
     for name in ("approve", "reject"):
         sp = sub.add_parser(name, help=f"mark a clip {name}d")
         sp.add_argument("id", type=int)
+        if name == "approve":
+            sp.add_argument("--held-ok", action="store_true",
+                            help="approve a held clip (only after watching all of it)")
 
     vo = sub.add_parser("voice", help="teach the app a streamer's voice (captions skip game voices)")
     vo.add_argument("channel")
@@ -258,7 +261,15 @@ def main(argv: list[str] | None = None) -> None:
         craft_clip(queue, a.id, channel_settings(settings, ch), ch.get("facecam"))
         print(queue.get(a.id).reel_path)
     elif a.cmd in ("approve", "reject"):
-        q().update(a.id, status=a.cmd + "d")
+        queue = q()
+        c = queue.get(a.id)
+        if not c:
+            sys.exit(f"clip {a.id} not found")
+        if a.cmd == "approve" and c.status == "held" and not a.held_ok:
+            from .safety import held_why
+            sys.exit(f"clip {a.id} is held ({held_why(c.receipt)}). Watch it, then run again "
+                     "with --held-ok.")
+        queue.update(a.id, status=a.cmd + "d")
         print(f"clip {a.id} {a.cmd}d")
 
 

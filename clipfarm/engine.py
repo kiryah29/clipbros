@@ -20,6 +20,7 @@ from .craft.captions import (Word, drop_dialogue, drop_sound_tags, fake_words, s
                              transcribe)
 from .craft.facecam import detect_facecam
 from .nudity import check_clip as check_nudity
+from .safety import hold_reasons
 from .detector import LagFilter, SpikeDetector, chat_values, score_spike
 from .models import Spike
 from .hooks import HookHistory, write_hook
@@ -404,7 +405,11 @@ def _craft_clip(queue: ClipQueue, clip_id: int, cfg: dict, facecam: dict | None,
             print(f"  nudity check clip {clip_id}: {safety['decision']} ({safety['why']})")
         render_reel(raw, reel, reel_cfg, facecam, words, hook_text=receipt.get("hook"),
                     chat=chat, censor=safety.get("ranges"), lead=lead, length=length)
-        status = "held" if safety["decision"] == "review" else "crafted"
+        # held: a person must look before it can be approved (nudity unsure, or gore etc.)
+        receipt["hold_reasons"] = hold_reasons(receipt, safety)
+        status = "held" if receipt["hold_reasons"] else "crafted"
+        if status == "held":
+            print(f"  clip {clip_id} held for review: {'; '.join(receipt['hold_reasons'])}")
         queue.update(clip_id, reel_path=str(reel), status=status, receipt=receipt)
     except Exception as e:
         err = getattr(e, "stderr", b"") or b""

@@ -67,7 +67,7 @@ class DashboardPage:
         crafted, held = count("crafted"), count("held")
         out.append(self._tile(
             "/control/posts?status=crafted", "review", "To review", str(crafted),
-            ["clips waiting for approve or reject"], f"{held} held by the nudity check" if held else ""))
+            ["clips waiting for approve or reject"], f"{held} held for a safety check" if held else ""))
 
         if self.queue:
             q = self.queue
