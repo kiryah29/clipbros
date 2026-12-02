@@ -67,4 +67,6 @@ class ClipQueue:
     def _row(r: sqlite3.Row) -> Clip:
         d = dict(r)
         d["receipt"] = json.loads(d["receipt"])
+        if d["status"] == "rejectd":   # older Reject clicks saved this misspelling
+            d["status"] = "rejected"
         return Clip(**d)
