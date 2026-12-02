@@ -38,6 +38,7 @@ from .voice import VoiceID, VoicePrint, sentences, streamer_only, tag_voices
 NO_VIDEO_TIMEOUT_S = 45     # no buffered video this long after (re)starting = recorder is stuck
 RECORDER_RETRIES = 2        # restarts before a run gives up on the stream
 RECORDER_RETRY_WAIT_S = 15
+FAILURE_FILE = "failure.json"   # written into the data dir when a run could not record
 
 
 def _fit(start: float, end: float, c: dict) -> tuple[float, float]:
@@ -576,6 +577,7 @@ class ChannelWorker:
         self.speech: SpeechTracker | None = None
         self.transcriber = None
         self.failure: str | None = None   # why recording gave up, if it did
+        self.failure_code = ""            # short machine-readable form of it (recorder.explain_failure)
 
     def _trigger(self, kind: str, start: float, end: float, **what) -> None:
         m, new = self.book.add(start, end, kind, **what)
@@ -755,15 +757,17 @@ class ChannelWorker:
             if isinstance(self.recorder, LiveRecorder):
                 rec = self.recorder
                 rec.prune()
-                problem = None
+                problem = code = None
                 if not rec.running:
-                    problem = "stream recorder exited (stream offline?)"
+                    code, text = rec.why_failed()
+                    problem = text
                 elif not rec.segments() and time.time() - rec.started_at > NO_VIDEO_TIMEOUT_S:
-                    problem = f"no video from the stream after {NO_VIDEO_TIMEOUT_S} s"
+                    code, text = rec.why_failed(waited_s=NO_VIDEO_TIMEOUT_S)
+                    problem = text
                 if problem:
-                    why = f"{problem}; streamlink said: {rec.last_error or 'nothing'}"
+                    why = problem + (f" (streamlink said: {rec.last_error})" if rec.last_error else "")
                     if rec.attempt > RECORDER_RETRIES:
-                        self.failure = why
+                        self.failure, self.failure_code = why, code
                         print(f"[{name}] giving up on video after {rec.attempt} tries: {why}")
                         return
                     print(f"[{name}] {why}; retrying in {RECORDER_RETRY_WAIT_S} s "
@@ -784,7 +788,11 @@ async def run_live(settings: dict, channels: list[dict], data_dir: Path) -> list
         print("No enabled channels in config/channels.yaml")
         return []
     await asyncio.gather(*(w.run() for w in workers))
-    return [f"{w.ch['name']}: {w.failure}" for w in workers if w.failure]
+    failed = [w for w in workers if w.failure]
+    if failed:   # the control page reads this to show the reason next to the failed run
+        (data_dir / FAILURE_FILE).write_text(json.dumps(
+            [{"channel": w.ch["name"], "code": w.failure_code, "reason": w.failure} for w in failed]))
+    return [f"{w.ch['name']}: {w.failure}" for w in failed]
 
 
 async def watch_chat(settings: dict, channel: dict) -> None:

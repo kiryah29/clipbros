@@ -139,9 +139,29 @@ def default_cmd(run_dir: Path, channel: str, game: str, minutes: int) -> list[st
 
 
 def stream_state(log: str) -> str:
-    if "stream offline" in log:
+    tail = log[log.rfind("monitoring"):] if "monitoring" in log else log
+    if "stream offline" in tail:
         return "offline"
+    if "retrying in" in tail or "giving up on video" in tail:   # recorder is failing, see its reason
+        return "trouble"
     return "live" if "monitoring" in log else "starting"
+
+
+def failure_reason(run_dir: Path) -> str:
+    """Why a run could not record, in plain words, or "" if it did not say. The run writes
+    failure.json (engine.FAILURE_FILE); older runs only have a "recording failed:" log line."""
+    try:
+        items = json.loads((run_dir / "failure.json").read_text())
+        return "; ".join(f"{i['channel']}: {i['reason']}" for i in items if i.get("reason"))
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    try:
+        for line in reversed((run_dir / "run.log").read_text("utf-8", "replace").splitlines()[-40:]):
+            if line.startswith("recording failed:"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
 
 
 class RunManager:
@@ -222,8 +242,11 @@ class RunManager:
             except asyncio.TimeoutError:
                 await self._kill(proc)
             r["status"] = "stopped" if r.get("stop") else ("finished" if proc.returncode == 0 else "failed")
+            if r["status"] == "failed":
+                r["reason"] = failure_reason(d) or f"The run stopped with error code {proc.returncode}; see the log."
         except OSError as ex:
             r["status"] = "failed"
+            r["reason"] = f"The run could not start: {ex}"
             with open(d / "run.log", "a", encoding="utf-8") as log:
                 log.write(f"could not start: {ex}\n")
         finally:
@@ -414,13 +437,15 @@ class ControlPages:
             log = self.runs.log_tail(r["id"]) if r["status"] == "running" else ""
             state = f" &middot; stream {stream_state(log)}" if r["status"] == "running" else ""
             last = log.strip().splitlines()[-1][:160] if log.strip() else ""
+            why = (f"<br><span class='err'>Why it failed: {e(r['reason'])}</span>"
+                   if r["status"] == "failed" and r.get("reason") else "")
             when = time.strftime("%d %b %H:%M", time.localtime(r["started"] or r["created"]))
             stop = (f"<form method='post' action='/control/runs/{r['id']}/stop'><button class='ghost'>Stop</button></form>"
                     if r["status"] in ACTIVE else "")
             out.append(
                 f"<div class='card row'><div><b>{e(r['channel'])}</b> &middot; {e(r['game'] or 'default')} &middot; "
                 f"{r['minutes']} min<br><span class='mut'>{when} &middot; <b>{e(r['status'])}</b>{state} &middot; "
-                f"{n} clip{'s' if n != 1 else ''}</span>{f'<br><code class=mut>{e(last)}</code>' if last else ''}</div>"
+                f"{n} clip{'s' if n != 1 else ''}</span>{why}{f'<br><code class=mut>{e(last)}</code>' if last else ''}</div>"
                 f"<div class='row' style='margin-left:auto'><a class='btn ghost' href='/clips?run={r['id']}'>Clips</a>{stop}</div></div>")
         return "".join(out)
 
