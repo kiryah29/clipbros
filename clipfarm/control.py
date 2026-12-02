@@ -344,6 +344,22 @@ class RunManager:
 
 
 # --------------------------------------------------------------------------- pages
+def experiment_line(rc: dict) -> str:
+    """What was tried on this clip (hook style, where the moment lands, cold open), to
+    match against the post's average watch time and "watched full video" in TikTok Studio."""
+    x = rc.get("experiment") or {}
+    if not x:
+        return ""
+    parts = [f"hook style {x['hook_style']}" if x.get("hook_style") else ""]
+    if x.get("onset_s") is not None:
+        parts.append(f"moment at {x['onset_s']:.1f} s")
+    if x.get("length_s") is not None:
+        parts.append(f"{x['length_s']:.0f} s long")
+    if x.get("cold_open_s"):
+        parts.append("cold open")
+    return f"<br><span class='mut'>test: {e(' · '.join(p for p in parts if p))}</span>"
+
+
 class ControlPages:
     def __init__(self, runs: RunManager, sessions: Sessions, password_hash: str | None, page,
                  posting: bool = False):
@@ -499,7 +515,8 @@ class ControlPages:
                     f"<p><b>Clip #{c.id}</b> &middot; score {c.score:.1f} &middot; <b>{e(c.status)}</b><br>"
                     f"<span class='mut'>{e(str(rc.get('why', '')))}</span><br>"
                     f"<span class='mut'>triggers: {e(', '.join(rc.get('triggers', [])))} &middot; "
-                    f"hook: {e(str(rc.get('hook', '')))}</span><br><span class='mut'>signals: {sig}</span>{safety}</p>"
+                    f"hook: {e(str(rc.get('hook', '')))}</span><br><span class='mut'>signals: {sig}</span>"
+                    f"{experiment_line(rc)}{safety}</p>"
                     f"<div class='row'><a class='btn ghost' href='{url}.mp4?dl=1'>Download</a>"
                     + (f"<a class='btn' href='{url}/tiktok'>Post to TikTok</a>"
                        if self.posting and c.status not in ("rejected", "posted") else "")

@@ -19,14 +19,23 @@ clip:
   post_roll_s: 16           # tail after the moment, so the reel can reach min_length_s
   max_length_s: 30          # reels are 20-30 s (longer only while a story is still being told)
   min_length_s: 20          # Hugo 2026-11-25: 11-16 s reels were too short
+  # quick payoffs don't need 20 s: padding them pushed the moment later. Types are
+  # ClipAgent clip types; anything not listed uses min_length_s
+  min_length_by_type: {fail: 15, funny: 15, rage: 15}
   raw_max_s: 50             # the cut from the buffer; the reel is re-anchored inside it
-  # The reel is re-timed on the loudest 250 ms of audio in that window (engine.py,
-  # audio.anchor_on_peak): it starts pre_s before the peak and ends post_s after the
-  # reaction fades, so the moment lands in the first ~6 s instead of at ~18 s. If the
-  # streamer keeps talking past the end (next word within story_gap_s), the reel follows
-  # the story up to story_max_s.
-  anchor: {enabled: true, pre_s: 6, post_s: 10, fade_ratio: 0.5, fade_gap_s: 2,
-           story_gap_s: 0.8, story_max_s: 40}
+  # The reel is re-timed on the audio (engine.py, audio.anchor_cut): the loudest 250 ms is
+  # the peak (usually the scream), the onset is where that loud run starts (what caused
+  # it). The reel starts pre_s before the onset and ends post_s after the reaction fades.
+  # 2026-12-02: on TikTok most viewers left at 0:02 with the peak ~6 s in, so the moment
+  # now lands in the first ~2-3 s; padding for min length goes to the end, and the start
+  # never moves more than max_setup_s before the onset. If the streamer keeps talking past
+  # the end (next word within story_gap_s), the reel follows the story up to story_max_s.
+  anchor: {enabled: true, pre_s: 2.5, post_s: 3, onset_ratio: 0.3, onset_max_s: 4,
+           max_setup_s: 4, fade_ratio: 0.5, fade_gap_s: 2, story_gap_s: 0.8, story_max_s: 40}
+  # Cold open: the reel opens on ~1 s of the peak, a white flash, then the clip from its
+  # start (a common TikTok "wait for it" opener). Off until we've compared it on posts.
+  cold_open: {enabled: false, types: [funny, fail, rage], before_s: 0.3, after_s: 0.7,
+              flash_s: 0.12}
   buffer_minutes: 5         # rolling video buffer kept on disk per channel
   quality: "1080p60,1080p,best"
 
@@ -205,11 +214,15 @@ reel:
     # (clipfarm/hookwriter.py): facts about the clip filled into a few proven hook patterns,
     # scored, templates as fallback. Compare both in the hook lab (clipbros.app/hooklab)
     # before switching: nothing changes on posted clips until this says rules.
-    writer: templates
+    writer: rules           # 2026-12-02: rules on (quote hooks like "X could only say OH MY GOD" lost viewers at 0:02)
     candidates: 3           # candidates kept in the receipt and shown in the hook lab
     min_score: 1.0          # below this the rule writer falls back to templates
     style_weights: {story: 1.2, story_outcome: 1.3, warning: 1.2, prediction: 1.1, stakes: 1.0,
-                    payoff: 1.0, viewer_title: 1.0, game: 0.9, chat_voice: 0.8, quote: 0.6}
+                    payoff: 1.1, question: 1.1, series: 1.1, viewer_title: 1.0, game: 0.9,
+                    chat_voice: 0.8, quote: 0.6}
+    # series hooks: "<STREAMER> <label> P.<n>", numbered per channel and label
+    # (data/series.json). ClipAgent clip types without a label never get one.
+    series_labels: {fail: FAILS, funny: FUNNY MOMENTS, clutch: CLUTCH MOMENTS, rage: RAGE MOMENTS}
     drop_kinds: [chat]      # template kinds never used: no "Chat went 6x faster"
     demote_kinds: [phrase, quote]   # rules writer's fallback uses these last
     plan_phrases: ["i'm gonna", "im gonna", "i'm going to", "let's", "lets", "watch me",
@@ -218,7 +231,7 @@ reel:
                     "this is gonna work", "i can't lose"]
     max_action_words: 6     # "I'm gonna <up to 6 words>"
     chat_min_support: 2     # a chat line needs this many other chatters saying the same thing
-    payoff_min_s: 3.0       # "Wait for the ..." only when the peak is this far in
+    payoff_min_s: 2.0       # "Wait for ..." only when the peak is this far in (cuts open ~2.5 s before it)
     min_confidence: 0.8     # sound / HUD facts below this are ignored (no fact beats a wrong one)
     max_chars: 42           # longer lines get skipped (card fits 3 lines on 9:16)
     max_quote_words: 6

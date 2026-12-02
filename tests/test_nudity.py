@@ -13,6 +13,9 @@ from clipfarm.queue import ClipQueue
 
 CFG = channel_settings(load_settings(), {"name": "x", "platform": "twitch"})
 NCFG = CFG["nudity"]
+# craft tests here are about the nudity check: keep the hook as given, no series file
+CRAFT = {**CFG, "data_dir": None, "reel": {**CFG["reel"], "transcriber": "none",
+                                           "hooks": {**CFG["reel"]["hooks"], "writer": "templates"}}}
 needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
 
 
@@ -169,7 +172,7 @@ def test_pipeline_holds_or_blurs(tmp_path, monkeypatch, decision, status):
     cid = q.add("x", "twitch", 0, 30, 50, {"hook": "h"}, raw_path=str(raw))
     result = {"decision": decision, "ranges": [[20.0, 23.5]] if decision != "clean" else [],
               "why": "test"}
-    engine.craft_clip(q, cid, {**CFG, "reel": {**CFG["reel"], "transcriber": "none"}}, None,
+    engine.craft_clip(q, cid, CRAFT, None,
                       words=[], nudity_check=lambda path, cfg, **k: result)
     c = q.get(cid)
     assert c.status == status
@@ -186,7 +189,7 @@ def test_game_moment_marked_for_safety_review_is_held(tmp_path, monkeypatch):
     cid = q.add("x", "twitch", 0, 30, 50, {"hook": "h", "safety_review": True,
                                            "moment": {"label": "graphic violence (review)"}},
                 raw_path=str(tmp_path / "1_raw.mp4"))
-    engine.craft_clip(q, cid, {**CFG, "reel": {**CFG["reel"], "transcriber": "none"}}, None,
+    engine.craft_clip(q, cid, CRAFT, None,
                       words=[], nudity_check=lambda path, cfg, **k: {"decision": "clean", "ranges": [],
                                                                      "why": "ok"})
     c = q.get(cid)

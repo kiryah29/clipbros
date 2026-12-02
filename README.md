@@ -232,7 +232,9 @@ pattern is only used when every slot comes from a real fact, so it never invents
 | warning | DO NOT steal the cop car in GTA 6 | a plan + a game + something went wrong (chat laughed / L / RIP, fail) |
 | prediction | Speed said "Watch this" | a confident line before the peak + it went wrong |
 | story_outcome | ... It failed | HUD reports a fail (HUD matching, later) |
-| payoff | Wait for the cops | a sound/HUD event mapped to a word, peak 3 s+ in |
+| payoff | Wait for the cops / Wait for Speed's reaction | (a sound/HUD event mapped to a word,) peak 2 s+ in |
+| question | How did Speed pull this off? / What was Speed thinking? | ClipAgent: clutch / a clear fail (fail or rage type, HUD fail, fail moment) |
+| series | SPEED FAILS P.4 | ClipAgent type with a label in `series_labels`; numbered per channel in `data/series.json` |
 | chat_voice | Chat: "he really thought that would work" | a reaction 2+ other chatters echoed (no orders, no talking to the streamer, strict blocklist) |
 | viewer_title | the Twitch clip title | a viewer renamed their clip (Twitch API, later) |
 | game | the profile's patterns and moment templates | the profile |
@@ -245,12 +247,31 @@ templates, with phrase/quote used last and the chat-speed lines gone. `my` becom
 `his`/`her`/`their` from the channel's `pronoun:` (default he). The receipt keeps
 `hook_writer`, `hook_facts` and `hook_candidates`.
 
-It is **off for posted clips** until you switch it on: `reel.hooks.writer: rules` in
-`config/settings.yaml`. Before that, compare in the **hook lab**: clipbros.app/hooklab
+It is **on** since 2026-12-02 (`reel.hooks.writer: rules`; set `templates` to go back).
+Compare in the **hook lab**: clipbros.app/hooklab
 (signed in) shows per clip the hook on the video, the rule writer's candidates and the facts
 behind them. Pick the best or "none are good" and flag bad candidates; picks are saved in
 `data/hooklab/picks.json` and the summary shows coverage and which styles win. Terminal
 version: `python -m clipfarm hooklab [--run <run id>]` (read-only, safe while the app runs).
+
+## Sharper cuts and testing what works (2026-12-02)
+
+On our own TikToks most viewers left at 0:02 while the moment sat ~6 s in. So the reel
+now opens on the moment (`clip.anchor` in settings.yaml):
+
+* **Onset, not scream.** The loudest 250 ms is usually the streamer's scream; the cut is
+  placed on the start of the loud run leading up to it (`onset_ratio`, at most
+  `onset_max_s` back) and opens `pre_s: 2.5` s before that.
+* **Short tail.** `post_s: 3` after the reaction fades (was 10).
+* **Minimum length per type.** `min_length_by_type` (fail/funny/rage 15 s, others
+  `min_length_s`). Padding goes to the end; the start never moves more than
+  `max_setup_s` before the onset, so a short file gives a shorter reel, not a late moment.
+* **Cold open** (`clip.cold_open`, off by default): ~1 s of the peak, a white flash, then
+  the clip from its start. For the clip types in `types`.
+
+Each clip's receipt has `experiment` (hook style, where the moment lands, length, cold
+open), also shown on /clips as "test: ...". Compare it with each post's average watch time
+and "watched full video" in TikTok Studio to see which hooks and cuts hold viewers.
 
 ## Nudity check
 

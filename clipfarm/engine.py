@@ -12,10 +12,11 @@ from pathlib import Path
 from .chat import make_chat_source
 from .chat.log import ChatLog
 from .chat.simulated import DEMO_LINES, SimulatedChat
-from .config import channel_settings
+from .config import ROOT, channel_settings
 from .craft import render_reel
+from .craft.reel import cold_open_source
 from .agent import below_floor, candidate_json, chat_evidence, evaluate
-from .audio import SAMPLE_RATE, AudioTracker, anchor_on_peak, decode_pcm, window_levels
+from .audio import SAMPLE_RATE, AudioTracker, anchor_cut, decode_pcm, window_levels
 from .craft.captions import (Word, drop_dialogue, drop_sound_tags, fake_words, subtitle_times,
                              transcribe)
 from .craft.facecam import detect_facecam
@@ -24,7 +25,7 @@ from .safety import hold_reasons
 from .detector import LagFilter, SpikeDetector, chat_values, score_spike
 from .models import Spike
 from .hooks import HookHistory, write_hook
-from .hookwriter import hook_cfg, pick_hook
+from .hookwriter import SeriesCounter, hook_cfg, pick_hook
 from .moments import classify, clip_window_for
 from .queue import ClipQueue
 from .recorder import DemoRecorder, LiveRecorder
@@ -236,6 +237,17 @@ def pick_facecam(raw: Path, channel: str, reel_cfg: dict, configured: dict | Non
 
 
 _craft_history: dict[str, HookHistory] = {}   # channel -> recent hooks picked at craft time
+_series: dict[str, SeriesCounter] = {}
+
+
+def series_counter(cfg: dict) -> SeriesCounter | None:
+    """Part numbers for series hooks, in <settings data_dir>/series.json so they go on
+    across runs (control runs have their own data dirs, so not the run's). None without
+    a data_dir (tests)."""
+    if not cfg.get("data_dir"):
+        return None
+    path = (ROOT / cfg["data_dir"] / "series.json").resolve()
+    return _series.setdefault(str(path), SeriesCounter(path))
 _clip_asr: dict = {}     # the per-clip caption model, loaded once (crafting is one at a time)
 
 
@@ -353,16 +365,25 @@ def _craft_clip(queue: ClipQueue, clip_id: int, cfg: dict, facecam: dict | None,
         if voice and voice.get("dropped"):
             print(f"  clip {clip_id}: {len(voice['dropped'])} line(s) not in "
                   f"{clip.channel}'s voice left out of the captions")
-        # re-time the clip around the loudest 250 ms (chat reacts seconds after the moment)
+        # re-time the clip on the audio: open just before what caused the loudest moment
+        # (chat reacts seconds after it, and viewers decide in ~2 s)
         shift, length, anchor = 0.0, None, None
-        if (cfg["clip"].get("anchor") or {}).get("enabled", True):
-            a = anchor_on_peak(window_levels(pcm if pcm is not None else decode_pcm(raw)),
-                               0.25, lead, cfg["clip"],
-                               [(w.start + lead, w.end + lead) for w in words or []])
+        ccfg = cfg["clip"]
+        ctype = (clip.receipt.get("clip_agent") or {}).get("clip_type")
+        min_len = (ccfg.get("min_length_by_type") or {}).get(ctype, ccfg.get("min_length_s", 20))
+        if (ccfg.get("anchor") or {}).get("enabled", True):
+            a = anchor_cut(window_levels(pcm if pcm is not None else decode_pcm(raw)),
+                           0.25, lead, {**ccfg, "min_length_s": min_len},
+                           [(w.start + lead, w.end + lead) for w in words or []])
             if a:
-                shift, length = a[0] - lead, a[1] - a[0]
+                shift, length = a["start"] - lead, a["end"] - a["start"]
+                ac = ccfg.get("anchor") or {}
+                # what was tried on this clip, to compare against how its post did
                 anchor = {"shift_s": round(shift, 2), "length_s": round(length, 2),
-                          "peak_s": round(a[2] - a[0], 2)}
+                          "peak_s": round(a["peak"] - a["start"], 2),
+                          "onset_s": round(a["onset"] - a["start"], 2),
+                          "pre_s": ac.get("pre_s"), "post_s": ac.get("post_s"),
+                          "min_length_s": min_len, "clip_type": ctype}
         lead += shift
         shifted = [replace(w, start=w.start - shift, end=w.end - shift) for w in words or []]
         words = [w for w in shifted if w.end > 0 and (length is None or w.start < length)]
@@ -388,7 +409,7 @@ def _craft_clip(queue: ClipQueue, clip_id: int, cfg: dict, facecam: dict | None,
                 peak = receipt["peak_ts"] - receipt["start_ts"] - shift
             picked = pick_hook(receipt, cfg, _craft_history.setdefault(clip.channel, HookHistory()),
                                words=[[w.text, w.start, w.end, w.voice] for w in shifted],
-                               chat=chat, peak=peak,
+                               chat=chat, peak=peak, series=series_counter(cfg),
                                seed=int(receipt.get("peak_ts") or receipt.get("start_ts") or 0))
             hook = picked["hook"]
         elif cap_source == "clip":
@@ -403,8 +424,35 @@ def _craft_clip(queue: ClipQueue, clip_id: int, cfg: dict, facecam: dict | None,
             receipt.update(picked)
         if safety["decision"] != "clean":
             print(f"  nudity check clip {clip_id}: {safety['decision']} ({safety['why']})")
-        render_reel(raw, reel, reel_cfg, facecam, words, hook_text=receipt.get("hook"),
-                    chat=chat, censor=safety.get("ranges"), lead=lead, length=length)
+        src, censor = raw, safety.get("ranges")
+        co = ccfg.get("cold_open") or {}
+        if co.get("enabled") and anchor and ctype in (co.get("types") or []):
+            # open on ~1 s of the peak, flash, then the clip from its start
+            pk = anchor["peak_s"]
+            src = raw.with_name(raw.name.replace("_raw", "_cold"))
+            tease = cold_open_source(raw, src, lead, length, pk - float(co.get("before_s", 0.3)),
+                                     pk + float(co.get("after_s", 0.7)),
+                                     float(co.get("flash_s", 0.12)))
+            t0 = max(0.0, pk - float(co.get("before_s", 0.3)))
+            words = [replace(w, start=w.start + tease, end=w.end + tease) for w in words]
+            chat = [[m[0] + tease, *m[1:]] for m in chat]
+            censor = ([[r0 - t0, r1 - t0, box] for r0, r1, box in censor or []
+                       if r1 > t0 and r0 < t0 + tease]            # blurred bits of the teaser
+                      + [[r0 + tease, r1 + tease, box] for r0, r1, box in censor or []])
+            censor = [[max(0.0, r0), min(r1, length + tease), box] for r0, r1, box in censor]
+            lead, length = 0.0, length + tease
+            anchor["cold_open_s"] = tease
+        receipt["experiment"] = {"hook_style": receipt.get("hook_kind"),
+                                 "hook_writer": receipt.get("hook_writer"),
+                                 **{k: anchor.get(k) for k in ("onset_s", "peak_s", "length_s",
+                                                               "pre_s", "cold_open_s")
+                                    if anchor and anchor.get(k) is not None}}
+        try:
+            render_reel(src, reel, reel_cfg, facecam, words, hook_text=receipt.get("hook"),
+                        chat=chat, censor=censor, lead=lead, length=length)
+        finally:
+            if src != raw:
+                src.unlink(missing_ok=True)
         # held: a person must look before it can be approved (nudity unsure, or gore etc.)
         receipt["hold_reasons"] = hold_reasons(receipt, safety)
         status = "held" if receipt["hold_reasons"] else "crafted"

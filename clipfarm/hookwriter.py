@@ -18,7 +18,11 @@ Patterns (core, every game):
   warning        DO NOT {action} in {game}                          (something went wrong)
   prediction     {streamer} said "{setup}"                          (and it went wrong)
   stakes         {stakes} and {streamer} still went for it         (HUD counters)
-  payoff         Wait for the {thing}                               (peak 3 s+ in)
+  payoff         Wait for the {thing} / Wait for {streamer}'s reaction   (peak 2 s+ in)
+  question       How did {streamer} pull this off?                  (ClipAgent: clutch)
+                 What was {streamer} thinking?                      (a clear fail)
+  series         {STREAMER} FAILS P.{n}                             (clip type has a series
+                                                                    label; numbered per channel)
   chat_voice     Chat: "{message}"                                  (echoed by other chatters)
   viewer_title   {title}                                            (Twitch clip title)
   quote          {streamer}: "{quote}"                              (demoted)
@@ -40,8 +44,8 @@ from .hooks import (DEFAULT_BLOCKLIST, FIELD_RE, FILLER, HookHistory, _norm, _sa
 from .moments import moment_def
 
 STYLE_WEIGHTS = {"story": 1.2, "story_outcome": 1.3, "warning": 1.2, "prediction": 1.1,
-                 "stakes": 1.0, "payoff": 1.0, "viewer_title": 1.0, "game": 0.9,
-                 "chat_voice": 0.8, "quote": 0.6}
+                 "stakes": 1.0, "payoff": 1.1, "question": 1.1, "series": 1.1,
+                 "viewer_title": 1.0, "game": 0.9, "chat_voice": 0.8, "quote": 0.6}
 
 # (style, template, extra facts that must be present besides the template's own slots)
 CORE_PATTERNS: list[tuple[str, str, tuple[str, ...]]] = [
@@ -52,6 +56,10 @@ CORE_PATTERNS: list[tuple[str, str, tuple[str, ...]]] = [
     ("prediction", "{streamer} really thought this would work", ("setup", "went_wrong")),
     ("stakes", "{stakes} and {streamer} still went for it", ()),
     ("payoff", "Wait for the {thing}", ("late_peak",)),
+    ("payoff", "Wait for {streamer}'s reaction", ("late_peak",)),
+    ("question", "How did {streamer} pull this off?", ("type_clutch",)),
+    ("question", "What was {streamer} thinking?", ("clear_fail",)),
+    ("series", "{series_name} P.{series_n}", ()),
     ("chat_voice", 'Chat: "{message}"', ()),
     ("viewer_title", "{title}", ()),
     ("quote", '{streamer}: "{quote}"', ()),
@@ -347,8 +355,8 @@ def _sound_thing(receipt: dict, cfg: dict, peak: float | None, min_conf: float) 
     return best[1] if best else ""
 
 
-def collect_facts(receipt: dict, cfg: dict, words=None, chat=None, peak: float | None = None
-                  ) -> dict:
+def collect_facts(receipt: dict, cfg: dict, words=None, chat=None, peak: float | None = None,
+                  series: "SeriesCounter | None" = None) -> dict:
     """Every fact a hook may use. `words`/`chat`/`peak` are timed from the same zero (the
     reel start at craft time, the clip window start live); defaults read the receipt."""
     hc = hook_cfg(cfg)
@@ -392,19 +400,31 @@ def collect_facts(receipt: dict, cfg: dict, words=None, chat=None, peak: float |
         thing = min(hud["_hud_words"], key=lambda tw: abs(tw[0] - (peak or 0)))[1]
     if thing:
         f["thing"] = thing
-    if peak is not None and peak >= float(hc.get("payoff_min_s", 3.0)):
+    if peak is not None and peak >= float(hc.get("payoff_min_s", 2.0)):
         f["late_peak"] = "1"
 
     react = reaction_of(receipt.get("top_tokens"), float(hc.get("reaction_share", 0.15)))
     agent = receipt.get("clip_agent") or {}
     ctype = agent.get("clip_type")
+    # ClipAgent writes confidence_score; "confidence" was read here before, so fail/rage
+    # clips never counted as "went wrong"
+    conf = float(agent.get("confidence_score", agent.get("confidence")) or 0)
     moment = receipt.get("moment") or {}
     mdef = moment_def(cfg.get("moments") or [], moment.get("name")) if moment else {}
     wrong = ("failed" in f or (react and react[0] in ("loss", "rip", "dead", "laugh"))
-             or (ctype in ("fail", "rage") and float(agent.get("confidence") or 0) >= 0.5)
+             or (ctype in ("fail", "rage") and conf >= 0.5)
              or mdef.get("clip_type") == "fail")
     if wrong:
         f["went_wrong"] = "1"
+    if ("failed" in f or (ctype in ("fail", "rage") and conf >= 0.5)
+            or mdef.get("clip_type") == "fail"):
+        f["clear_fail"] = "1"        # a real fail, not just chat laughing
+    if ctype and conf >= 0.5:
+        f[f"type_{ctype}"] = "1"
+    label = (hc.get("series_labels") or {}).get(ctype) if ctype and conf >= 0.5 else None
+    if label and series is not None and streamer:
+        name = f"{streamer.upper()} {label}"
+        f.update(series_name=name, series_n=str(series.peek(name)))
     if moment.get("name"):
         f["moment"] = moment["name"]
     return {k: v for k, v in f.items() if v and (k.startswith("_") or _safe(str(v), block))}
@@ -472,11 +492,11 @@ def score(text: str, style: str, facts: dict, hc: dict, nouns: set[str],
 
 
 def candidates(receipt: dict, cfg: dict, history: HookHistory | None = None, words=None,
-               chat=None, peak: float | None = None, seed: int | None = None
-               ) -> tuple[list[Candidate], dict]:
+               chat=None, peak: float | None = None, seed: int | None = None,
+               series: "SeriesCounter | None" = None) -> tuple[list[Candidate], dict]:
     """All filled patterns, best first, one text per style. Returns (candidates, facts)."""
     hc = hook_cfg(cfg)
-    facts = collect_facts(receipt, cfg, words, chat, peak)
+    facts = collect_facts(receipt, cfg, words, chat, peak, series)
     block = DEFAULT_BLOCKLIST | {w.lower() for w in hc.get("blocklist") or []}
     max_chars = int(hc.get("max_chars", 42))
     nouns = _nouns(cfg)
@@ -515,19 +535,22 @@ def public_facts(facts: dict) -> dict:
 
 def pick_hook(receipt: dict, cfg: dict, history: HookHistory | None = None, words=None,
               chat=None, peak: float | None = None, seed: int | None = None,
-              writer: str | None = None) -> dict:
+              writer: str | None = None, series: "SeriesCounter | None" = None) -> dict:
     """The hook for a clip and why: {hook, hook_kind, hook_writer, hook_facts,
-    hook_candidates}. writer: rules | templates (default reel.hooks.writer)."""
+    hook_candidates}. writer: rules | templates (default reel.hooks.writer).
+    series: numbers series hooks ("JASON FAILS P.4"); without it there are none."""
     hc = hook_cfg(cfg)
     writer = writer or hc.get("writer", "templates")
     out: dict = {"hook_writer": "templates"}
     if writer == "rules":
-        cands, facts = candidates(receipt, cfg, history, words, chat, peak, seed)
+        cands, facts = candidates(receipt, cfg, history, words, chat, peak, seed, series)
         out["hook_facts"] = public_facts(facts)
         out["hook_candidates"] = [c.to_list() for c in cands[:int(hc.get("candidates", 3))]]
         good = [c for c in cands if c.score >= float(hc.get("min_score", 1.0))]
         if good:
             c = good[0]
+            if c.style == "series" and series is not None:
+                series.commit(facts["series_name"])     # the number is used: next one is +1
             if history:
                 history.add(c.text, "rules:" + c.style)
                 history.styles.append(c.style)
@@ -540,3 +563,34 @@ def pick_hook(receipt: dict, cfg: dict, history: HookHistory | None = None, word
     if history:
         history.styles.append(kind)
     return {**out, "hook": text, "hook_kind": kind}
+
+
+class SeriesCounter:
+    """Part numbers for series hooks ("JASON FAILS P.4"), one count per series name, kept
+    in a small JSON file so numbers go on after a restart. A number is only used up when
+    a series hook is picked; a clip that is later rejected leaves a gap (P.3, P.5)."""
+
+    def __init__(self, path=None):
+        import json
+        from pathlib import Path
+        self.path = Path(path) if path else None
+        self.counts: dict[str, int] = {}
+        if self.path and self.path.exists():
+            try:
+                self.counts = {str(k): int(v) for k, v in json.loads(self.path.read_text()).items()}
+            except (ValueError, OSError):
+                self.counts = {}
+
+    def peek(self, name: str) -> int:
+        return self.counts.get(name, 0) + 1
+
+    def commit(self, name: str) -> int:
+        import json
+        n = self.peek(name)
+        self.counts[name] = n
+        if self.path:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.counts, indent=1))
+            tmp.replace(self.path)
+        return n
