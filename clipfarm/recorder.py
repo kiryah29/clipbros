@@ -8,6 +8,7 @@ video so the pipeline runs offline.
 from __future__ import annotations
 
 import atexit
+import re
 import shutil
 import subprocess
 import sys
@@ -93,6 +94,44 @@ def _kill_tree(p: subprocess.Popen | None) -> None:
         p.wait(timeout=5)
 
 
+# (code, plain-language reason, regex over streamlink's last message). First match wins.
+_FAILURE_RULES = [
+    ("not_installed", "streamlink is not installed on this computer.",
+     r"streamlink is not installed|not recognized as an internal|No such file"),
+    ("sub_only", "The stream is subscriber-only (or needs a Twitch login), so it cannot be recorded.",
+     r"subscriber|sub-only|subscribers only|requires? (a )?(login|auth)|\b401\b|unauthori[sz]ed"),
+    ("blocked", "Twitch refused access (geo-block, age/mature gate or a ban on this network).",
+     r"\b403\b|forbidden|geo|not available in your (country|region)|mature|age.restrict|access denied"),
+    ("no_quality", "The wanted video quality is not offered by this stream. Try quality 'best'.",
+     r"specified stream|could not be found|no stream.*quality|quality.*(not|unavailable)"),
+    ("offline", "The channel is offline (or the name is wrong), so there is nothing to record.",
+     r"no playable streams|unable to open url.*404|\b404\b|not found|offline|does not exist"),
+    ("ended", "The stream ended while recording.",
+     r"stream ended|end of stream|stream has ended"),
+    ("network", "The connection to Twitch dropped or timed out (network problem).",
+     r"timed? ?out|timeout|connection|max retries|name or service|getaddrinfo|network|"
+     r"failed to read|read error|temporary failure|\b50[0-4]\b"),
+]
+
+
+def explain_failure(streamlink_msg: str = "", *, streamlink_exit: int | None = None,
+                    ffmpeg_exit: int | None = None, waited_s: float | None = None) -> tuple[str, str]:
+    """Why recording failed, as (short_code, plain sentence). `streamlink_msg` is the last line
+    streamlink wrote; the exit codes are None while a process is still running."""
+    msg = re.sub(r"https?://\S+", "", streamlink_msg or "").strip()   # a channel name must not match a rule
+    for code, text, pattern in _FAILURE_RULES:
+        if msg and re.search(pattern, msg, re.I):
+            return code, text
+    if ffmpeg_exit not in (None, 0) and streamlink_exit in (None, 0):
+        return "ffmpeg", f"ffmpeg (the video cutter) stopped with error code {ffmpeg_exit}."
+    if waited_s is not None and not msg:
+        return "no_video", (f"No video arrived for {waited_s:.0f} s. The stream may still be starting, "
+                            "stuck on ads, or the connection is too slow.")
+    if streamlink_exit not in (None, 0):
+        return "streamlink", f"streamlink stopped with error code {streamlink_exit} and gave no reason."
+    return "unknown", "The recorder stopped and gave no reason."
+
+
 def _run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
@@ -156,6 +195,13 @@ class LiveRecorder:
         """Stop streamlink and ffmpeg (and streamlink's child process on Windows)."""
         for p in (self.sl, self.proc):   # streamlink first, so ffmpeg flushes the last segment
             _kill_tree(p)
+
+    def why_failed(self, waited_s: float | None = None) -> tuple[str, str]:
+        """(code, plain sentence) for the recorder's current problem."""
+        return explain_failure(self.last_error,
+                               streamlink_exit=self.sl.poll() if self.sl else None,
+                               ffmpeg_exit=self.proc.poll() if self.proc else None,
+                               waited_s=waited_s)
 
     @property
     def running(self) -> bool:
