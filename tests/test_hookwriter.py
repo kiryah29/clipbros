@@ -122,10 +122,14 @@ def test_pick_hook_writers_and_fallback():
     assert rules["hook_candidates"][0][0] == rules["hook"]
     # no usable facts: templates, with phrase/quote demoted and chat speed gone
     r = receipt(top_tokens=[["KEKW", 40]], speech={"phrases": ["no way"]})
-    fb = pick_hook(r, GTA, words=said("uh what"), peak=2.0, seed=1, writer="rules")
+    fb = pick_hook(r, GTA, words=said("uh what"), peak=1.5, seed=1, writer="rules")
     assert fb["hook_writer"] == "templates" and fb["hook_kind"] == "laugh"
-    # the default writer is still today's templates: the phrase wins there
-    assert pick_hook(r, GTA, words=said("uh what"), peak=2.0, seed=1)["hook_kind"] == "phrase"
+    # with the moment 2 s+ in there is always a payoff to promise
+    pay = pick_hook(r, GTA, words=said("uh what"), peak=2.0, seed=1, writer="rules")
+    assert pay["hook_writer"] == "rules" and pay["hook"] == "Wait for Speed's reaction"
+    # templates writer: the phrase wins there
+    assert pick_hook(r, GTA, words=said("uh what"), peak=2.0, seed=1,
+                     writer="templates")["hook_kind"] == "phrase"
 
 
 def test_history_avoids_the_same_style_twice():
@@ -232,3 +236,24 @@ def test_craft_writes_the_rule_hook_onto_the_reel(tmp_path, monkeypatch):
     assert seen["hook_text"] == r["hook"] and "steal the cop car" in r["hook"]
     assert r["hook_live"] == 'Speed: "OH MY GOD"' and r["hook_facts"]["action"] == "steal the cop car"
     assert len(r["hook_candidates"]) >= 2
+
+
+def test_question_and_series_hooks(tmp_path):
+    from clipfarm.hookwriter import SeriesCounter
+    clutch = receipt(clip_agent={"clip_type": "clutch", "confidence_score": 0.8})
+    cands, facts = candidates(clutch, GTA, words=said("uh what"), peak=1.0, seed=1)
+    assert "How did Speed pull this off?" in [c.text for c in cands]
+    assert "series_name" not in facts                  # no counter: no series hooks
+    # a fail: the question that fits, and a numbered series that goes on after a restart
+    fail = receipt(clip_agent={"clip_type": "fail", "confidence_score": 0.8})
+    path = tmp_path / "series.json"
+    hc = {**GTA, "reel": {**GTA["reel"], "hooks": {**GTA["reel"].get("hooks", {}),
+          "series_labels": {"fail": "FAILS"}, "style_weights": {"series": 5.0}}}}
+    picks = [pick_hook(fail, hc, words=said("uh what"), peak=1.0, seed=1, writer="rules",
+                       series=SeriesCounter(path))["hook"] for _ in range(2)]
+    assert picks == ["SPEED FAILS P.1", "SPEED FAILS P.2"]
+    cands, _ = candidates(fail, GTA, words=said("uh what"), peak=1.0, seed=1)
+    assert "What was Speed thinking?" in [c.text for c in cands]
+    # low confidence: no type facts
+    weak = receipt(clip_agent={"clip_type": "clutch", "confidence_score": 0.3})
+    assert "type_clutch" not in candidates(weak, GTA, words=said("uh"), peak=1.0, seed=1)[1]

@@ -75,3 +75,39 @@ def test_story_still_running_extends_past_max_length():
     assert start == 6.0 and end == 46.0                    # capped at story_max_s
     quiet = [(14, 14.5), (40, 41)]                         # a pause before the end: no extension
     assert anchor_on_peak(lv, 0.25, 0, C, quiet)[1] == 21.0
+
+
+# ---------------------------------------------------------------- sharper cuts (2026-12-02)
+SHARP = {"min_length_s": 15, "max_length_s": 30,
+         "anchor": {"pre_s": 2.5, "post_s": 3, "onset_ratio": 0.3, "onset_max_s": 4,
+                    "max_setup_s": 4, "fade_ratio": 0.5, "fade_gap_s": 2}}
+
+
+def test_cut_opens_on_what_caused_the_scream():
+    # a crash at 16 s gets louder until the scream at 18 s
+    lv = levels(45, {16: 0.5, 16.25: 0.5, 16.5: 0.6, 16.75: 0.6, 17: 0.7, 17.25: 0.7,
+                     17.5: 0.8, 17.75: 0.8, 18: 1.0})
+    from clipfarm.audio import anchor_cut
+    a = anchor_cut(lv, 0.25, 0, SHARP)
+    assert a["peak"] == 18.0 and a["onset"] == 16.0
+    assert a["start"] == 13.5                          # 2.5 s before the crash, not the scream
+    assert a["end"] - a["start"] == 15.0               # quick payoff: padded at the end only
+    # the old setting (onset off) anchors on the scream
+    assert anchor_cut(lv, 0.25, 0, C)["start"] == 14.0
+
+
+def test_onset_never_reaches_further_back_than_onset_max():
+    lv = levels(45, {t / 4: 0.6 for t in range(40, 72)} | {18: 1.0})   # 10 s of loud talk
+    from clipfarm.audio import anchor_cut
+    a = anchor_cut(lv, 0.25, 0, SHARP)
+    assert a["onset"] == 14.0 and a["start"] == 11.5
+
+
+def test_short_file_takes_a_shorter_reel_not_a_late_moment():
+    # the peak is near the end of the file: the old rule moved the start back for min length
+    from clipfarm.audio import anchor_cut
+    lv = levels(30, {27: 0.9})
+    old = anchor_cut(lv, 0.25, 0, {**C, "min_length_s": 20})
+    assert old["peak"] - old["start"] == 17.0          # moment 17 s in: everyone has left
+    a = anchor_cut(lv, 0.25, 0, {**SHARP, "min_length_s": 20})
+    assert a["peak"] - a["start"] <= 4.0 and a["end"] == 30.0

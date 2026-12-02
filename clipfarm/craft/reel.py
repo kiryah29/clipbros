@@ -31,6 +31,30 @@ def probe_duration(path: Path) -> float:
     return float(json.loads(out.stdout)["format"]["duration"])
 
 
+def cold_open_source(raw: Path, out: Path, lead: float, length: float,
+                     t0: float, t1: float, flash_s: float = 0.12) -> float:
+    """Write `out`: the part t0..t1 of the clip (the peak), then the whole clip from its
+    start with a short white flash, so the reel opens on the moment and then rewinds to
+    the setup. Times are seconds from the clip start (`lead` seconds into `raw`).
+    Returns the teaser length, which every caption/chat/blur time must be shifted by."""
+    t0, t1 = max(0.0, t0), min(length, t1)
+    tease = round(t1 - t0, 3)
+    if tease <= 0:
+        raise ValueError("cold open: empty teaser")
+    f = (f"[0:v]split[a][b];[a]trim={t0:.3f}:{t1:.3f},setpts=PTS-STARTPTS[tv];"
+         f"[b]trim=0:{length:.3f},setpts=PTS-STARTPTS,"
+         f"fade=t=in:st=0:d={flash_s:.3f}:color=white[mv];"
+         f"[0:a]asplit[c][d];[c]atrim={t0:.3f}:{t1:.3f},asetpts=PTS-STARTPTS[ta];"
+         f"[d]atrim=0:{length:.3f},asetpts=PTS-STARTPTS[ma];"
+         f"[tv][ta][mv][ma]concat=n=2:v=1:a=1[v][au]")
+    subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{max(0.0, lead):.3f}", "-t", f"{length:.3f}", "-i", str(raw),
+                    "-filter_complex", f, "-map", "[v]", "-map", "[au]",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k", str(out)], check=True, capture_output=True)
+    return tease
+
+
 def _even(x: float) -> int:
     return int(x) // 2 * 2
 
