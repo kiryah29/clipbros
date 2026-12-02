@@ -225,3 +225,45 @@ def test_api_errors_are_readable():
         yt._check({"error": "invalid_grant", "error_description": "Token has been revoked."}, 400)
     except yt.YouTubeError as ex:
         assert str(ex) == "invalid_grant: Token has been revoked."
+
+
+def test_dropped_upload_asks_youtube_before_failing(tmp_path, monkeypatch):
+    """The connection breaks after YouTube got the file: use the finished video, don't fail
+    (a retry would post the Short twice). If YouTube doesn't have it all, fail cleanly."""
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"reel")
+    calls = {"full_puts": 0}
+
+    async def start(req):
+        return web.Response(headers={"Location": f"http://{req.host}/upload/session/s1"})
+
+    async def put(req):
+        if req.headers.get("Content-Range", "").startswith("bytes */"):   # status check
+            if calls["have_it"]:
+                return web.json_response({"id": "vid9"})
+            return web.Response(status=308)
+        calls["full_puts"] += 1
+        await req.read()
+        await asyncio.sleep(1)                     # the answer never makes it back in time
+        return web.json_response({"id": "vid9"})
+
+    async def run(have_it):
+        calls["have_it"] = have_it
+        app = web.Application()
+        app.add_routes([web.post("/upload/youtube/v3/videos", start), web.put("/upload/session/s1", put)])
+        g, gbase = await serve(app)
+        point_at(monkeypatch, gbase)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=0.3)) as s:
+                c = yt.YouTubeClient(YT, s)
+                tok = yt.Token({"access_token": "at", "expires_in": 3600})
+                try:
+                    return await c.upload(tok, video, "t", "d")
+                except yt.YouTubeError as ex:
+                    return f"error: {ex}"
+        finally:
+            await g.cleanup()
+
+    assert asyncio.run(run(True)) == "vid9"
+    assert asyncio.run(run(False)).startswith("error: Upload interrupted")
+    assert calls["full_puts"] == 2                 # one upload each time, never a second one

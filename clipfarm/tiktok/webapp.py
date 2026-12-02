@@ -27,6 +27,7 @@ from ..instagram.webapp import InstagramPages
 from ..dashboard import DashboardPage
 from ..posting import ConnectionsPage, Poster, PostQueue, PostsPages
 from ..queue import ClipQueue
+from ..safety import held_why
 from ..youtube import api as yt_api
 from ..youtube.webapp import YouTubePages
 from .api import Config, TikTokClient, TikTokError, Token, TokenStore, authorize_url
@@ -177,7 +178,7 @@ class App:
         runs = "".join(
             f"<div class='card row'><div><b>{e(c.channel)}</b> &middot; clip #{c.id} &middot; {e(c.status)}<br>"
             f"<span class='mut'>{e(str(c.receipt.get('hook', '')))}</span>"
-            + ("<br><span class='err'>Held by the nudity check: watch it before posting</span>"
+            + (f"<br><span class='err'>Held ({e(held_why(c.receipt))}): watch it before posting</span>"
                if c.status == "held" else "") + "</div>"
             f"<a class='btn' style='margin-left:auto' href='/runs/{r['id']}/clip/{c.id}/tiktok'>Review</a></div>"
             for r, c in self.run_clips())
@@ -187,7 +188,7 @@ class App:
             items = "".join(
                 f"<div class='card row'><div><b>Clip #{c.id}</b> &middot; {e(c.channel)}<br>"
                 f"<span class='mut'>score {c.score:.2f} &middot; {e(str(c.receipt.get('why', '')))}</span>"
-                + ("<br><span class='err'>Held by the nudity check: watch it before posting</span>"
+                + (f"<br><span class='err'>Held ({e(held_why(c.receipt))}): watch it before posting</span>"
                    if c.status == "held" else "") + "</div>"
                 f"<a class='btn' style='margin-left:auto' href='/clip/{c.id}'>Review</a></div>" for c in clips)
         else:
@@ -260,7 +261,7 @@ class App:
         opts = info.get("privacy_level_options", [])
         options = "<option value='' selected disabled>Select who can view this video</option>" + "".join(
             f"<option value='{e(o)}'>{e(PRIVACY_LABELS.get(o, o))}</option>" for o in opts)
-        held = ("<p class='err'>Held by the nudity check: watch the whole clip before posting.</p>"
+        held = (f"<p class='err'>Held ({e(held_why(c.receipt))}): watch the whole clip before posting.</p>"
                 if c.status == "held" else "")
         dis = {k: info.get(f"{k}_disabled", False) for k in ("comment", "duet", "stitch")}
         toggles = "".join(
@@ -362,13 +363,20 @@ async function poll(){{const r=await fetch('/status/{e(pid)}');const j=await r.j
         for k, key in (("comment", "tiktok_comments"), ("duet", "tiktok_duet"), ("stitch", "tiktok_stitch")):
             post_info[f"disable_{k}"] = bool(info.get(f"{k}_disabled")) or not settings.get(key)
         pid = await self.client().publish_video(tok, path, post_info)
+        # TikTok has the video now: mark it before the status checks, so a failing check can
+        # never make the post queue upload it a second time
+        self.runs.set_posted(rid, cid, "tiktok", f"publish:{pid}")
         user = info.get("creator_username", "")
         url = f"https://www.tiktok.com/@{user}" if user else f"publish:{pid}"
         deadline = time.time() + 10 * 60
         while time.time() < deadline:
-            data = await self.client().publish_status(tok, pid)
+            try:
+                data = await self.client().publish_status(tok, pid)
+            except (TikTokError, aiohttp.ClientError, asyncio.TimeoutError):
+                data = {}                             # a hiccup: keep checking until the deadline
             st = data.get("status")
             if st == "FAILED":
+                self.runs.set_posted(rid, cid, "tiktok", None)   # not on TikTok: a retry may post it
                 raise TikTokError(f"TikTok could not publish it: {data.get('fail_reason') or 'unknown reason'}")
             if st == "PUBLISH_COMPLETE":
                 ids = data.get("publicaly_available_post_id") or []   # TikTok's spelling
@@ -376,7 +384,7 @@ async function poll(){{const r=await fetch('/status/{e(pid)}');const j=await r.j
                     url = f"https://www.tiktok.com/@{user}/video/{ids[0]}"
                 break
             await asyncio.sleep(self.poll_s)
-        self.runs.update_receipt(rid, cid, {"posted_to": {**(c.receipt.get("posted_to") or {}), "tiktok": url}})
+        self.runs.set_posted(rid, cid, "tiktok", url)
         return url
 
     async def status(self, request: web.Request) -> web.Response:

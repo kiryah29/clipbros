@@ -273,7 +273,108 @@ def test_dashboard_tiles_after_sign_in(tmp_path):
     for href in ("/control", "/control/posts?status=crafted", "/control/posts", "/control/connections",
                  "/clips", "/hooklab"):
         assert f"class='tile' href='{href}'" in page
-    assert "1 held by the nudity check" in page
+    assert "1 held for a safety check" in page
     assert "<h3>Posts</h3><div class='big'>1</div>" in page          # the approved clip waits in the queue
     assert "<h3>Connections</h3><div class='big'>0/3</div>" in page
     assert "Auto on but not connected: Instagram, YouTube" in page
+
+
+def test_held_clip_needs_a_confirmed_approve(tmp_path):
+    rid, cid, run_dir = make_run(tmp_path)
+    q = ClipQueue(run_dir / "queue.db")
+    q.update(cid, status="held", receipt={**q.get(cid).receipt, "hold_reasons": ["nudity check: unsure"]})
+    q.db.close()
+
+    async def run():
+        app = build_app(TT, tmp_path / "q.db", tmp_path / "tiktok_token.json",
+                        password_hash=hash_password("pw", 1000), allow_posting=True,
+                        control_dir=tmp_path / "control", ig_cfg=IG, post_loop=False)
+        r = web.AppRunner(app)
+        await r.setup()
+        s = web.TCPSite(r, "127.0.0.1", 0)
+        await s.start()
+        base = f"http://127.0.0.1:{s._server.sockets[0].getsockname()[1]}"
+        url = f"{base}/runs/{rid}/clip/{cid}/approve"
+        out = {}
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as c:
+            await c.post(base + "/signin", data={"password": "pw"})
+            first = await c.post(url, data={"next": "/control/posts"}, allow_redirects=False)
+            out["first"] = (first.status, await first.text())
+            out["status_after_first"] = ClipQueue(run_dir / "queue.db").get(cid).status
+            out["queued_after_first"] = app["poster"].queue.get(rid, cid)
+            ok = await c.post(url, data={"next": "/control/posts", "confirm_held": "1"},
+                              allow_redirects=False)
+            out["ok"] = (ok.status, ok.headers.get("Location"))
+            out["queued"] = app["poster"].queue.get(rid, cid)
+        await r.cleanup()
+        return out
+
+    out = asyncio.run(run())
+    status, page = out["first"]
+    assert status == 409 and "nudity check: unsure" in page and "name='confirm_held'" in page
+    assert out["status_after_first"] == "held" and out["queued_after_first"] is None
+    assert out["ok"] == (302, "/control/posts") and out["queued"] is not None
+    assert ClipQueue(run_dir / "queue.db").get(cid).status == "approved"
+
+
+def test_platform_that_took_the_video_is_never_posted_again(tmp_path):
+    """A post fn marks the clip as soon as the platform accepts it; if a later step fails,
+    the retry must see that mark instead of uploading again."""
+    rid, cid, _ = make_run(tmp_path)
+    runs = RunManager(tmp_path / "control")
+    q = PostQueue(tmp_path / "pq.json")
+    q.settings["auto"] = {"instagram": True, "tiktok": False, "youtube": False}
+    calls = []
+
+    async def instagram(r, c, settings):
+        calls.append(c)
+        runs.set_posted(r, c, "instagram", "media-1")     # Meta published it ...
+        raise RuntimeError("permalink lookup timed out")  # ... then a follow-up call failed
+
+    poster = Poster(q, runs, {"instagram": instagram})
+    q.add(rid, cid, now=100)
+    asyncio.run(poster.tick(now=200))
+    st = q.get(rid, cid)["platforms"]["instagram"]
+    assert st["state"] == "failed"
+    st["next_try"] = 0
+    asyncio.run(poster.tick(now=300))
+    assert st["state"] == "posted" and st["url"] == "media-1" and calls == [cid]
+
+
+def test_tiktok_status_hiccup_or_failure_never_double_posts(tmp_path, monkeypatch):
+    from clipfarm.tiktok import api as tt
+    from test_tiktok import fake_tiktok
+
+    calls = {"statuses": ["ERR", "PUBLISH_COMPLETE"]}
+    rid, cid, run_dir = make_run(tmp_path)
+    second = add_clip(run_dir)
+
+    async def run():
+        f = web.AppRunner(fake_tiktok(calls))
+        await f.setup()
+        fs = web.TCPSite(f, "127.0.0.1", 0)
+        await fs.start()
+        monkeypatch.setattr(tt, "API", f"http://127.0.0.1:{fs._server.sockets[0].getsockname()[1]}")
+        tt.TokenStore(tmp_path / "tiktok_token.json").save(tt.Token({"access_token": "a", "expires_in": 9999}))
+        app = build_app(TT, tmp_path / "q.db", tmp_path / "tiktok_token.json", allow_posting=True,
+                        control_dir=tmp_path / "control", post_loop=False)
+        r = web.AppRunner(app)
+        await r.setup()
+        state = app["poster"].posters["tiktok"].__self__
+        state.poll_s = 0
+        url = await state.auto_post(rid, cid, {"tiktok_privacy": "SELF_ONLY"})
+        calls["statuses"] = ["FAILED"]
+        failed = None
+        try:
+            await state.auto_post(rid, second, {"tiktok_privacy": "SELF_ONLY"})
+        except tt.TikTokError as ex:
+            failed = str(ex)
+        out = (url, state.runs.clip(rid, cid).receipt, state.runs.clip(rid, second).receipt, failed)
+        await r.cleanup()
+        await f.cleanup()
+        return out
+
+    url, first, second_receipt, failed = asyncio.run(run())
+    assert url == "https://www.tiktok.com/@bob" and first["posted_to"]["tiktok"] == url
+    assert len(calls["chunks"]) == 2                               # one upload per clip, no repeat
+    assert "too_short" in failed and "tiktok" not in (second_receipt.get("posted_to") or {})

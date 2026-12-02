@@ -27,6 +27,7 @@ from aiohttp import web
 
 from .config import ROOT, load_channels
 from .queue import ClipQueue
+from .safety import held_why
 from .streamers import FILE as STREAMERS_FILE, StreamerRegistry
 
 CHANNEL_RE = re.compile(r"^[A-Za-z0-9_]{3,25}$")   # Twitch login names; no '-', so never a flag
@@ -307,6 +308,18 @@ class RunManager:
             finally:
                 q.db.close()
 
+    def set_posted(self, rid: str, cid: int, platform: str, where: str | None) -> None:
+        """Record where the clip went on `platform` (None: take it off again). Call it the
+        moment a platform accepts the video, before anything else can fail: the post queue
+        never posts a platform that is listed here a second time."""
+        c = self.clip(rid, cid)
+        if not c:
+            return
+        posted = {k: v for k, v in (c.receipt.get("posted_to") or {}).items() if k != platform}
+        if where:
+            posted[platform] = where
+        self.update_receipt(rid, cid, {"posted_to": posted})
+
     def set_status(self, rid: str, cid: int, status: str) -> None:
         q = self._queue(rid)
         if q:
@@ -467,7 +480,7 @@ class ControlPages:
                 sig = ", ".join(f"{e(k)} {v:.2f}" for k, v in (rc.get("signals") or {}).items()
                                 if isinstance(v, (int, float)))
                 nd = rc.get("nudity") or {}
-                safety = (f"<br><span class='err'>HELD, check before posting: {e(str(nd.get('why', '')))}</span>"
+                safety = (f"<br><span class='err'>HELD, check before posting: {e(held_why(rc))}</span>"
                           if c.status == "held" else
                           f"<br><span class='mut'>nudity check: {e(str(nd.get('why', '')))}</span>"
                           if nd.get("ranges") else "")
@@ -510,10 +523,30 @@ class ControlPages:
     async def mark(self, request: web.Request) -> web.Response:
         rid = self._rid(request)
         action, cid = request.match_info["action"], int(request.match_info["cid"])
+        form = await request.post()
+        nxt = str(form.get("next", ""))
+        nxt = nxt if re.fullmatch(r"/control/posts(\?status=[a-z]+)?", nxt) else f"/clips?run={rid}"
+        c = self.runs.clip(rid, cid)
+        if not c:
+            raise web.HTTPNotFound()
+        if action == "approve" and c.status == "held" and form.get("confirm_held") != "1":
+            # approving queues it for automatic posting: a held clip needs a deliberate look first
+            url = f"/runs/{rid}/clip/{cid}"
+            return self.page("Held clip", (
+                f"<h2>Clip #{cid} is held</h2><p class='err'>{e(held_why(c.receipt))}</p>"
+                "<p>Watch the whole clip. Approving puts it in the post queue, and it may be posted "
+                "automatically.</p>"
+                f"<video controls playsinline src='{url}.mp4'></video>"
+                f"<div class='row'><form method='post' action='{url}/approve'>"
+                f"<input type='hidden' name='next' value='{e(nxt)}'>"
+                "<input type='hidden' name='confirm_held' value='1'>"
+                "<button>I watched it: approve</button></form>"
+                f"<form method='post' action='{url}/reject'><input type='hidden' name='next' value='{e(nxt)}'>"
+                "<button class='ghost'>Reject</button></form>"
+                f"<a class='btn ghost' href='{e(nxt)}'>Back</a></div>"), status=409)
         self.runs.set_status(rid, cid, action + "d")
         self.on_mark(rid, cid, action + "d")
-        nxt = str((await request.post()).get("next", ""))
-        raise web.HTTPFound(nxt if re.fullmatch(r"/control/posts(\?status=[a-z]+)?", nxt) else f"/clips?run={rid}")
+        raise web.HTTPFound(nxt)
 
     def routes(self) -> list:
         clip = "/runs/{rid}/clip/{cid:\\d+}"

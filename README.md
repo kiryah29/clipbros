@@ -263,8 +263,13 @@ so a small naked figure in a wide shot is caught as well as a close-up.
   reel's gameplay. Facecam, hook card and captions stay sharp. The clip is `crafted` as usual.
 * **unsure** (a frame outside the blurred part scores just under the blur line), **mostly
   nude** (over half the clip would be blurred) or **check could not run**: the clip is
-  rendered but its status is `held`, the control page and TikTok page flag it, and it
+  rendered but its status is `held`, every clip and review page shows why, and it
   needs a human look before posting.
+
+Game moments marked `safety: review` in a game profile (gore in `gta6.yaml`) are held the
+same way, even when the nudity check is clean. Approving a held clip first shows the video
+and the reason and asks you to confirm (on the command line: `approve <id> --held-ok`),
+because approving puts it in the post queue.
 
 The result is in the receipt under `nudity` (decision, blurred ranges, labels, why).
 Try it on any video: `python -m clipfarm setup-nudity path/to/clip.mp4`.

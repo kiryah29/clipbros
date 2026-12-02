@@ -22,6 +22,8 @@ from typing import Awaitable, Callable
 
 from aiohttp import web
 
+from .safety import held_why
+
 log = logging.getLogger(__name__)
 e = html.escape
 
@@ -477,7 +479,7 @@ class PostsPages:
     def _clip_row(self, r: dict, c, nxt: str) -> str:
         base = f"/runs/{r['id']}/clip/{c.id}"
         rc = c.receipt
-        held = (f"<br><span class='err'>Held by the nudity check: {e(str((rc.get('nudity') or {}).get('why', '')))}</span>"
+        held = (f"<br><span class='err'>Held: {e(held_why(rc))}</span>"
                 if c.status == "held" else "")
         act = []
         if c.status not in ("approved", "posted"):

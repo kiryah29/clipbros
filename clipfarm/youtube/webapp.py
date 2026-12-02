@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from aiohttp import web
 
 from ..posting import back_to
+from ..safety import held_why
 
 from .api import PRIVACY, Config, Token, TokenStore, YouTubeClient, YouTubeError, authorize_url, short_url, shorts_title
 
@@ -156,7 +157,7 @@ class YouTubePages:
             return self.page("Review", f"<p class='err'>Could not load your YouTube channel: {e(str(ex))}</p>")
         base = f"/runs/{rid}/clip/{c.id}"
         done = (c.receipt.get("posted_to") or {}).get("youtube")
-        held = ("<p class='err'>Held by the nudity check: watch the whole clip before posting.</p>"
+        held = (f"<p class='err'>Held ({e(held_why(c.receipt))}): watch the whole clip before posting.</p>"
                 if c.status == "held" else "")
         again = f"<p class='err'>Already posted to YouTube: {e(done)}</p>" if done else ""
         opts = "".join(f"<option value='{p}'{' selected' if p == 'public' else ''}>{p.title()}</option>"

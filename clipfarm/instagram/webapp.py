@@ -13,9 +13,11 @@ import secrets
 import time
 from urllib.parse import urlparse
 
+import aiohttp
 from aiohttp import web
 
 from ..posting import back_to
+from ..safety import held_why
 
 from .api import Config, InstagramClient, InstagramError, Token, TokenStore, authorize_url
 
@@ -35,8 +37,9 @@ class InstagramPages:
         self.cfg, self.store, self.runs, self.page = cfg, store, runs, page
         self.http = http_getter                 # the app's aiohttp session (made at startup)
         self.states: dict[str, str] = {}       # OAuth state -> the redirect_uri the login used
-        self.pending: dict[str, dict] = {}      # container id -> what to publish and mark
-        self.locks: dict[str, asyncio.Lock] = {}
+        self.pending: dict[str, dict] = {}      # container id -> a manual post being published
+        self.locks: dict[tuple, asyncio.Lock] = {}   # per clip: one upload/publish at a time
+        self.tasks: set[asyncio.Task] = set()
         self.poll_s = 5.0                       # auto_post: seconds between processing checks
 
     @property
@@ -154,7 +157,7 @@ class InstagramPages:
             return self.page("Review", f"<p class='err'>Could not load your Instagram account: {e(str(ex))}</p>")
         base = f"/runs/{rid}/clip/{c.id}"
         done = (c.receipt.get("posted_to") or {}).get("instagram")
-        held = ("<p class='err'>Held by the nudity check: watch the whole clip before posting.</p>"
+        held = (f"<p class='err'>Held ({e(held_why(c.receipt))}): watch the whole clip before posting.</p>"
                 if c.status == "held" else "")
         again = f"<p class='err'>Already posted to Instagram: {e(done)}</p>" if done else ""
         body = f"""
@@ -180,16 +183,31 @@ c.addEventListener('change',()=>{{g.disabled=!c.checked;}});</script>"""
         if "consent" not in form:
             return self.page("Not posted", "<p class='err'>Tick the box to confirm you reviewed the clip.</p>")
         ig_id = tok.user_id
-        try:
-            container = await self.client().create_reel(
-                tok, ig_id, str(form.get("caption", "")), "share_to_feed" in form)
-            await self.client().upload_video(tok, container, path)
-        except InstagramError as ex:
-            return self.page("Not posted", f"<p class='err'>{e(str(ex))}</p>"
-                             f"<a href='/runs/{rid}/clip/{c.id}/instagram'>Back</a>")
-        self.pending[container] = {"rid": rid, "cid": c.id, "media": None, "ig_id": ig_id}
-        body = f"""<div class='card'><p>Instagram is processing the reel. This takes up to a few minutes;
-keep this page open.</p><p id='s' class='mut'>IN_PROGRESS</p></div>
+        lock = self.locks.setdefault((rid, c.id), asyncio.Lock())
+        busy = lock.locked() or any(j["rid"] == rid and j["cid"] == c.id and not j.get("done")
+                                    for j in self.pending.values())
+        done = (self.runs.clip(rid, c.id).receipt.get("posted_to") or {}).get("instagram")
+        if busy or done:                         # a double click must not post twice
+            return self.page("Already posting", "<p>This clip is already "
+                             f"{'on Instagram: ' + e(done) if done else 'being posted to Instagram'}.</p>"
+                             "<p><a href='/clips'>&larr; Clips</a></p>")
+        async with lock:
+            try:
+                container = await self.client().create_reel(
+                    tok, ig_id, str(form.get("caption", "")), "share_to_feed" in form)
+                await self.client().upload_video(tok, container, path)
+            except InstagramError as ex:
+                return self.page("Not posted", f"<p class='err'>{e(str(ex))}</p>"
+                                 f"<a href='/runs/{rid}/clip/{c.id}/instagram'>Back</a>")
+        job = {"rid": rid, "cid": c.id, "status": "IN_PROGRESS", "permalink": "", "error": "",
+               "done": False}
+        self.pending[container] = job
+        # published by the app itself, so closing this page (or never polling) can't stop it
+        task = asyncio.get_running_loop().create_task(self._run_job(tok, ig_id, container, job))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        body = f"""<div class='card'><p>Instagram is processing the reel. This takes up to a few minutes.
+The app publishes it when it's ready, even if you close this page.</p><p id='s' class='mut'>IN_PROGRESS</p></div>
 <script>
 async function poll(){{const r=await fetch('/instagram/status/{e(container)}');const j=await r.json();
  const s=document.getElementById('s');
@@ -200,28 +218,57 @@ async function poll(){{const r=await fetch('/instagram/status/{e(container)}');c
         return self.page("Posting to Instagram", body)
 
     async def status(self, request: web.Request) -> web.Response:
-        container = request.match_info["container"]
-        job = self.pending.get(container)
-        tok = await self.token()
-        if not job or not tok:
-            return web.json_response({"error": "unknown upload or not connected"}, status=404)
-        lock = self.locks.setdefault(container, asyncio.Lock())
-        async with lock:                         # two polls must not publish twice
-            if job["media"]:
-                return web.json_response({"status": "PUBLISHED", "permalink": job.get("permalink", "")})
+        job = self.pending.get(request.match_info["container"])
+        if not job:
+            return web.json_response({"error": "unknown upload"}, status=404)
+        if job["error"]:
+            return web.json_response({"error": job["error"]})
+        if job["permalink"]:
+            return web.json_response({"status": "PUBLISHED", "permalink": job["permalink"]})
+        return web.json_response({"status": job["status"]})
+
+    async def _run_job(self, tok: Token, ig_id: str, container: str, job: dict) -> None:
+        try:
+            job["permalink"] = await self._publish_when_ready(tok, ig_id, container, job["rid"],
+                                                              job["cid"], job)
+        except Exception as ex:   # noqa: BLE001  shown on the page that polls
+            job["error"] = str(ex)[:400]
+        finally:
+            job["done"] = True
+
+    async def _publish_when_ready(self, tok: Token, ig_id: str, container: str, rid: str, cid: int,
+                                  job: dict | None = None) -> str:
+        """Wait for Meta to process the uploaded container, publish it once, and return the
+        reel's link. The media id is recorded the moment it is published, so a failing link
+        lookup afterwards can never lead to a second post."""
+        deadline = time.time() + 15 * 60
+        while True:
             try:
                 st = await self.client().container_status(tok, container)
-                code = st.get("status_code", "")
-                if code == "FINISHED":
-                    job["media"] = await self.client().publish(tok, job["ig_id"], container)
-                    job["permalink"] = await self.client().permalink(tok, job["media"])
-                    self.runs.update_receipt(job["rid"], job["cid"], {"posted_to": {
-                        **(self.runs.clip(job["rid"], job["cid"]).receipt.get("posted_to") or {}),
-                        "instagram": job["permalink"] or job["media"]}})
-                    return web.json_response({"status": "PUBLISHED", "permalink": job["permalink"]})
-                return web.json_response({"status": code, "detail": st.get("status", "")})
-            except InstagramError as ex:
-                return web.json_response({"error": str(ex)})
+            except (InstagramError, aiohttp.ClientError, asyncio.TimeoutError):
+                st = {}                           # a hiccup: keep checking until the deadline
+            code = st.get("status_code", "")
+            if job is not None and code:
+                job["status"] = code
+            if code == "FINISHED":
+                break
+            if code in ("ERROR", "EXPIRED"):
+                raise InstagramError(f"Instagram could not process the reel: {st.get('status') or code}")
+            if time.time() > deadline:
+                raise InstagramError("Instagram took longer than 15 minutes to process the reel.")
+            await asyncio.sleep(self.poll_s)
+        async with self.locks.setdefault(("publish", rid, cid), asyncio.Lock()):
+            done = (self.runs.clip(rid, cid).receipt.get("posted_to") or {}).get("instagram")
+            if done:
+                return done
+            media = await self.client().publish(tok, ig_id, container)
+            self.runs.set_posted(rid, cid, "instagram", media)
+        try:
+            link = await self.client().permalink(tok, media) or media
+        except (InstagramError, aiohttp.ClientError, asyncio.TimeoutError):
+            return media                         # posted; only the link is missing
+        self.runs.set_posted(rid, cid, "instagram", link)
+        return link
 
     async def auto_post(self, rid: str, cid: int, settings: dict | None = None) -> str:
         """Post a queued clip without a page (the post queue). Returns the reel's link."""
@@ -235,22 +282,7 @@ async function poll(){{const r=await fetch('/instagram/status/{e(container)}');c
             raise InstagramError("The clip file is gone.")
         container = await self.client().create_reel(tok, tok.user_id, default_caption(c), True)
         await self.client().upload_video(tok, container, path)
-        deadline = time.time() + 15 * 60
-        while True:
-            st = await self.client().container_status(tok, container)
-            code = st.get("status_code", "")
-            if code == "FINISHED":
-                break
-            if code in ("ERROR", "EXPIRED"):
-                raise InstagramError(f"Instagram could not process the reel: {st.get('status') or code}")
-            if time.time() > deadline:
-                raise InstagramError("Instagram took longer than 15 minutes to process the reel.")
-            await asyncio.sleep(self.poll_s)
-        media = await self.client().publish(tok, tok.user_id, container)
-        permalink = await self.client().permalink(tok, media) or media
-        self.runs.update_receipt(rid, cid, {"posted_to": {
-            **(self.runs.clip(rid, cid).receipt.get("posted_to") or {}), "instagram": permalink}})
-        return permalink
+        return await self._publish_when_ready(tok, tok.user_id, container, rid, cid)
 
     def routes(self) -> list:
         clip = "/runs/{rid}/clip/{cid:\\d+}/instagram"

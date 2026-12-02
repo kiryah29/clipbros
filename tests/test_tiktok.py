@@ -37,7 +37,10 @@ def fake_tiktok(calls):
                                   "error": {"code": "ok"}})
 
     async def status(req):
-        return web.json_response({"data": {"status": "PUBLISH_COMPLETE"}, "error": {"code": "ok"}})
+        st = calls["statuses"].pop(0) if calls.get("statuses") else "PUBLISH_COMPLETE"
+        if st == "ERR":                                   # TikTok's API having a bad moment
+            return web.json_response({"error": {"code": "internal_error", "message": "try later"}})
+        return web.json_response({"data": {"status": st, "fail_reason": "too_short"}, "error": {"code": "ok"}})
 
     async def user(req):
         return web.json_response({"data": {"user": {"display_name": "Bob", "avatar_url": ""}},

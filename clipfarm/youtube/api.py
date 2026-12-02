@@ -14,6 +14,7 @@ projects that Google has not audited can only upload private videos.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -195,10 +196,29 @@ class YouTubeClient:
             session_url = r.headers.get("Location", "")
         if not session_url:
             raise YouTubeError("YouTube did not return an upload URL")
-        with path.open("rb") as f:
-            async with self.http.put(session_url, data=f, headers={
-                    **self._auth(tok), "Content-Type": "video/mp4"}) as r:
-                video = await self._json(r)
+        try:
+            with path.open("rb") as f:
+                async with self.http.put(session_url, data=f, headers={
+                        **self._auth(tok), "Content-Type": "video/mp4"}) as r:
+                    video = await self._json(r)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as ex:
+            # the connection broke, maybe after YouTube got the whole file: ask before failing,
+            # or a retry uploads the same Short twice
+            video = await self.upload_result(tok, session_url, size)
+            if video is None:
+                raise YouTubeError(f"Upload interrupted ({ex.__class__.__name__}); nothing was posted.")
         if not video.get("id"):
             raise YouTubeError(f"Upload finished without a video id: {str(video)[:200]}")
         return str(video["id"])
+
+    async def upload_result(self, tok: Token, session_url: str, size: int) -> dict | None:
+        """The video resource of a resumable upload that finished, or None if YouTube does not
+        have the whole file (HTTP 308 = incomplete; Google's "check the upload status" call)."""
+        try:
+            async with self.http.put(session_url, data=b"", headers={
+                    **self._auth(tok), "Content-Range": f"bytes */{size}"}) as r:
+                if r.status in (200, 201):
+                    return await self._json(r)
+        except (aiohttp.ClientError, asyncio.TimeoutError, YouTubeError):
+            pass
+        return None
